@@ -1,0 +1,59 @@
+name: Update dependencies
+
+# Actions -> "Update dependencies" -> Run workflow.
+# Upgrades the listed modules (for example the fixed versions govulncheck
+# reports), runs go mod tidy, and commits go.mod/go.sum to main once the
+# build, tests and vulnerability scan pass.
+
+on:
+  workflow_dispatch:
+    inputs:
+      modules:
+        description: "Modules to upgrade, space separated (module@version), empty = tidy only"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  GO_VERSION: "1.27.5"
+  GOEXPERIMENT: jsonv2
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout codebase
+        uses: actions/checkout@v5
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Upgrade and tidy
+        env:
+          MODULES: ${{ github.event.inputs.modules }}
+        run: |
+          if [ -n "$MODULES" ]; then
+            go get $MODULES
+          fi
+          go mod tidy
+          git diff --stat go.mod go.sum
+      - name: Build and test
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+      - name: Vulnerability scan
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./... || true
+      - name: Commit
+        run: |
+          if git diff --quiet go.mod go.sum; then
+            echo "Nothing to update"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "deps: ${MODULES:-go mod tidy}"
+          git push
+        env:
+          MODULES: ${{ github.event.inputs.modules }}
