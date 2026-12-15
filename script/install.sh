@@ -37,6 +37,7 @@ fi
 # 参数解析
 ########################
 VERSION_ARG=""
+NO_VERIFY=false
 API_HOST_ARG=""
 NODE_ID_ARG=""
 API_KEY_ARG=""
@@ -50,8 +51,10 @@ parse_args() {
                 NODE_ID_ARG="$2"; shift 2 ;;
             --api-key)
                 API_KEY_ARG="$2"; shift 2 ;;
+            --no-verify)
+                NO_VERIFY=true; shift ;;
             -h|--help)
-                echo "用法: $0 [版本号] [--api-host URL] [--node-id ID] [--api-key KEY]"
+                echo "用法: $0 [版本号] [--api-host URL] [--node-id ID] [--api-key KEY] [--no-verify]"
                 exit 0 ;;
             --*)
                 echo "未知参数: $1"; exit 1 ;;
@@ -241,6 +244,8 @@ generate_v2node_config() {
     ]
 }
 EOF
+        # 配置文件包含节点通讯密钥，仅 root 可读
+        chmod 600 /etc/v2node/config.json
         echo -e "${green}V2node 配置文件生成完成,正在重新启动服务${plain}"
         if [[ x"${release}" == x"alpine" ]]; then
             service v2node restart
@@ -255,6 +260,34 @@ EOF
         else
             echo -e "${red}v2node 可能启动失败，请使用 v2node log 查看日志信息${plain}"
         fi
+}
+
+# 下载发布包并用发布附带的 .dgst 文件校验 SHA-256
+# 之前 `curl | pv` 的退出码是 pv 的，下载失败（例如 404）也会被当作成功
+download_and_verify() {
+    local url="$1" out="$2"
+    curl -fsSL "$url" | pv -s 30M -W -N "下载进度" > "$out"
+    if [[ ${PIPESTATUS[0]} -ne 0 || ! -s "$out" ]]; then
+        return 1
+    fi
+    if [[ "$NO_VERIFY" == true ]]; then
+        echo -e "${yellow}已跳过 SHA-256 校验 (--no-verify)${plain}"
+        return 0
+    fi
+    local expected actual
+    expected=$(curl -fsSL "${url}.dgst" | grep -iE '^SHA(2-)?256' | head -n1 | awk '{print $NF}')
+    if [[ -z "$expected" ]]; then
+        echo -e "${red}无法获取校验文件 ${url}.dgst，如确认来源可信可加 --no-verify 跳过${plain}"
+        return 1
+    fi
+    actual=$(sha256sum "$out" | awk '{print $1}')
+    if [[ "${expected,,}" != "${actual,,}" ]]; then
+        echo -e "${red}SHA-256 校验失败：期望 ${expected}，实际 ${actual}${plain}"
+        rm -f "$out"
+        return 1
+    fi
+    echo -e "${green}SHA-256 校验通过${plain}"
+    return 0
 }
 
 install_v2node() {
@@ -274,16 +307,14 @@ install_v2node() {
         fi
         echo -e "${green}检测到最新版本：${last_version}，开始安装...${plain}"
         url="https://github.com/wyx2685/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
-        curl -sL "$url" | pv -s 30M -W -N "下载进度" > /usr/local/v2node/v2node-linux.zip
-        if [[ $? -ne 0 ]]; then
+        if ! download_and_verify "$url" /usr/local/v2node/v2node-linux.zip; then
             echo -e "${red}下载 v2node 失败，请确保你的服务器能够下载 Github 的文件${plain}"
             exit 1
         fi
     else
         last_version="v${version_param#v}"
         url="https://github.com/wyx2685/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
-        curl -sL "$url" | pv -s 30M -W -N "下载进度" > /usr/local/v2node/v2node-linux.zip
-        if [[ $? -ne 0 ]]; then
+        if ! download_and_verify "$url" /usr/local/v2node/v2node-linux.zip; then
             echo -e "${red}下载 v2node $1 失败，请确保此版本存在${plain}"
             exit 1
         fi
@@ -335,8 +366,18 @@ LimitCORE=infinity
 LimitNOFILE=999999
 WorkingDirectory=/usr/local/v2node/
 ExecStart=/usr/local/v2node/v2node server
+ExecReload=/bin/kill -HUP \$MAINPID
 Restart=always
 RestartSec=10
+# Hardening that keeps root and full filesystem access (panel-configured
+# certificate paths can live anywhere, e.g. /root/.acme.sh) but limits what a
+# compromised process could do.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target
@@ -355,6 +396,7 @@ EOF
             first_install=false
         else
             cp config.json /etc/v2node/
+            chmod 600 /etc/v2node/config.json
             first_install=true
         fi
     else
@@ -375,8 +417,13 @@ EOF
     fi
 
 
-    curl -o /usr/bin/v2node -Ls https://raw.githubusercontent.com/wyx2685/v2node/main/script/v2node.sh
-    chmod +x /usr/bin/v2node
+    if curl -fLs -o /usr/bin/v2node.new https://raw.githubusercontent.com/wyx2685/v2node/main/script/v2node.sh; then
+        mv -f /usr/bin/v2node.new /usr/bin/v2node
+        chmod +x /usr/bin/v2node
+    else
+        rm -f /usr/bin/v2node.new
+        echo -e "${red}下载管理脚本失败${plain}"
+    fi
 
     cd $cur_dir
     rm -f install.sh
@@ -398,7 +445,6 @@ EOF
     echo "v2node uninstall    - 卸载 v2node"
     echo "v2node version      - 查看 v2node 版本"
     echo "------------------------------------------"
-    curl -fsS --max-time 10 "https://api.v-50.me/counter" || true
 
     if [[ $first_install == true ]]; then
         read -rp "检测到你为第一次安装 v2node，是否自动生成 /etc/v2node/config.json？(y/n): " if_generate

@@ -9,12 +9,23 @@ A v2board backend base on moddified xray-core.
 ### 一键安装
 
 ```
-wget -N https://raw.githubusercontent.com/wyx2685/v2node/master/script/install.sh && bash install.sh
+wget -N https://raw.githubusercontent.com/wyx2685/v2node/main/script/install.sh && bash install.sh
 ```
 
 ## 构建
+
+需要 Go 1.27.5 或更高版本。内核源码（Xray-core v26.11.9 稳定版及 v2node 所需的 AnyTLS/TUIC 等补丁）位于 `third_party/`，说明见 `third_party/README.md`；本次改动说明见 `REWORK.md`。
+
 ``` bash
 GOEXPERIMENT=jsonv2 go build -v -o build_assets/v2node -trimpath -ldflags "-X 'github.com/wyx2685/v2node/cmd.version=$version' -s -w -buildid="
+```
+
+## 测试
+
+``` bash
+GOEXPERIMENT=jsonv2 go test -race ./...
+# 端到端测试（需要 v2node 与 xray 可执行文件、python3、curl）
+test/e2e/run.sh ./build_assets/v2node /path/to/xray
 ```
 
 ## Stars 增长记录

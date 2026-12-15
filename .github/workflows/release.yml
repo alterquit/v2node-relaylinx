@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - master
+      - main
     paths:
       - "**/*.go"
       - "go.mod"
@@ -22,7 +22,26 @@ on:
 
 jobs:
 
+  test:
+    runs-on: ubuntu-latest
+    env:
+      GOEXPERIMENT: jsonv2
+    steps:
+      - name: Checkout codebase
+        uses: actions/checkout@v5
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.5'
+      - name: Vet
+        run: go vet ./...
+      - name: Test (race detector)
+        run: go test -race -count=1 ./...
+      - name: Known-vulnerability scan
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   build:
+    needs: test
     strategy:
       matrix:
         # Include amd64 on all platforms.
@@ -104,7 +123,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version: '1.27.3'
+          go-version: '1.27.5'
 
       - name: Get project dependencies
         run: |
