@@ -1,21 +1,32 @@
 package dispatcher
 
 import (
+	"io"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/protocol"
-	"github.com/xtls/xray-core/proxy/anytls"
-	"github.com/xtls/xray-core/proxy/tuic"
 )
 
+// ManagedWriter wraps the inbound side of a user's link so that removing the
+// user from the panel can tear the connection down immediately.
 type ManagedWriter struct {
 	writer  buf.Writer
 	manager *LinkManager
+	// killed is set when the user is removed. Writes fail from then on, which
+	// is what actually ends the connection: closing the inner writer alone is
+	// a no-op for several inbounds (e.g. VLESS), and interrupting only the
+	// uplink let downloads keep streaming after the user was deleted.
+	killed atomic.Bool
 }
 
 func (w *ManagedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	if w.killed.Load() {
+		buf.ReleaseMulti(mb)
+		return io.ErrClosedPipe
+	}
 	return w.writer.WriteMultiBuffer(mb)
 }
 
@@ -24,27 +35,20 @@ func (w *ManagedWriter) Close() error {
 	return common.Close(w.writer)
 }
 
+// LinkManager tracks the live links of one user.
+//
+// Xray-core v26.11.9 (the stable release) has no per-account cancellation
+// context, so v2node tracks links for every protocol itself. A removed user's
+// connections are closed by UnregisterUser instead of lingering until they
+// go idle.
 type LinkManager struct {
 	user   *protocol.MemoryUser
-	links  map[*ManagedWriter]buf.Reader
-	mu     sync.RWMutex
+	links  map[*ManagedWriter][]buf.Reader
+	mu     sync.Mutex
 	closed bool
 }
 
-// TUIC and AnyTLS do not attach an account cancellation context to streams.
-func needsLinkTracking(user *protocol.MemoryUser) bool {
-	switch user.Account.(type) {
-	case *tuic.MemoryAccount, *anytls.MemoryAccount:
-		return true
-	default:
-		return false
-	}
-}
-
 func (d *DefaultDispatcher) RegisterUser(user *protocol.MemoryUser) {
-	if !needsLinkTracking(user) {
-		return
-	}
 	manager := &LinkManager{user: user}
 	if old, ok := d.linkManagers.Swap(user.Email, manager); ok {
 		old.(*LinkManager).CloseAll()
@@ -57,10 +61,12 @@ func (d *DefaultDispatcher) UnregisterUser(email string) {
 	}
 }
 
-func (d *DefaultDispatcher) trackLink(user *protocol.MemoryUser, writer buf.Writer, reader buf.Reader) (buf.Writer, bool) {
-	if !needsLinkTracking(user) {
-		return writer, true
-	}
+// trackLink registers the link with the user's manager. readers are the pipe
+// ends to interrupt when the user is removed (both directions where the link
+// has them). It returns false when the user is no longer registered (removed,
+// or replaced by a newer account object with the same email), in which case
+// the caller must drop the link.
+func (d *DefaultDispatcher) trackLink(user *protocol.MemoryUser, writer buf.Writer, readers ...buf.Reader) (buf.Writer, bool) {
 	value, ok := d.linkManagers.Load(user.Email)
 	if !ok {
 		return writer, false
@@ -72,19 +78,19 @@ func (d *DefaultDispatcher) trackLink(user *protocol.MemoryUser, writer buf.Writ
 		return writer, false
 	}
 	if manager.links == nil {
-		manager.links = make(map[*ManagedWriter]buf.Reader)
+		manager.links = make(map[*ManagedWriter][]buf.Reader)
 	}
 	managed := &ManagedWriter{writer: writer, manager: manager}
-	manager.links[managed] = reader
+	manager.links[managed] = readers
 	return managed, true
 }
 
 func (m *LinkManager) RemoveWriter(writer *ManagedWriter) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if !m.closed {
 		delete(m.links, writer)
 	}
+	m.mu.Unlock()
 }
 
 func (m *LinkManager) CloseAll() {
@@ -94,13 +100,15 @@ func (m *LinkManager) CloseAll() {
 		return
 	}
 	m.closed = true
-
 	links := m.links
 	m.links = nil
 	m.mu.Unlock()
 
-	for w, r := range links {
+	for w, readers := range links {
+		w.killed.Store(true)
 		common.Close(w.writer)
-		common.Interrupt(r)
+		for _, r := range readers {
+			common.Interrupt(r)
+		}
 	}
 }

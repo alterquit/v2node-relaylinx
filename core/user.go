@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -46,67 +47,118 @@ func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo
 	if err != nil {
 		return fmt.Errorf("get user manager error: %s", err)
 	}
-	var user string
+	tc := vc.dispatcher.TrafficCounter(tag)
 	vc.users.mapLock.Lock()
 	defer vc.users.mapLock.Unlock()
+	var errs []error
 	for i := range users {
-		user = format.UserTag(tag, users[i].Uuid)
+		user := format.UserTag(tag, users[i].Uuid)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err = userManager.RemoveUser(ctx, user)
+		err := userManager.RemoveUser(ctx, user)
 		cancel()
 		if err != nil {
-			return err
+			// Keep going: one stale user must not block removing the rest.
+			errs = append(errs, fmt.Errorf("remove %s: %w", users[i].Uuid, err))
+		}
+		// Close the user's live connections first so nothing keeps counting,
+		// then keep the unreported traffic so it is pushed on the next report
+		// instead of being dropped with the counter.
+		vc.dispatcher.UnregisterUser(user)
+		if up, down := tc.Take(user); up+down > 0 {
+			if uid := vc.users.uidMap[user]; uid != 0 {
+				vc.users.addPendingLocked(tag, panel.UserTraffic{UID: uid, Upload: up, Download: down})
+			}
 		}
 		delete(vc.users.uidMap, user)
-		if v, ok := vc.dispatcher.Counter.Load(tag); ok {
-			tc := v.(*counter.TrafficCounter)
-			tc.Delete(user)
-		}
-		vc.dispatcher.UnregisterUser(user)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
+// GetUserTrafficSlice drains the counters of users above the report threshold
+// (in KB, as configured in the panel) and returns them together with any
+// traffic carried over from removed users or failed reports. Counters are
+// drained with an atomic swap, so bytes counted concurrently are not lost.
+// If the report fails, hand the slice back with RestoreUserTraffic.
 func (vc *V2Core) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserTraffic, error) {
-	trafficSlice := make([]panel.UserTraffic, 0)
-	vc.users.mapLock.RLock()
-	defer vc.users.mapLock.RUnlock()
+	vc.users.mapLock.Lock()
+	defer vc.users.mapLock.Unlock()
+	byUID := make(map[int]*panel.UserTraffic)
+	order := make([]int, 0)
+	add := func(t panel.UserTraffic) {
+		if cur, ok := byUID[t.UID]; ok {
+			cur.Upload += t.Upload
+			cur.Download += t.Download
+			return
+		}
+		tt := t
+		byUID[t.UID] = &tt
+		order = append(order, t.UID)
+	}
+	for _, t := range vc.users.pending[tag] {
+		add(t)
+	}
+	delete(vc.users.pending, tag)
+
+	threshold := int64(mintraffic) * 1000
 	if v, ok := vc.dispatcher.Counter.Load(tag); ok {
 		c := v.(*counter.TrafficCounter)
 		c.Counters.Range(func(key, value interface{}) bool {
 			email := key.(string)
 			traffic := value.(*counter.TrafficStorage)
-			up := traffic.UpCounter.Load()
-			down := traffic.DownCounter.Load()
-			if up+down > int64(mintraffic*1000) {
-				traffic.UpCounter.Store(0)
-				traffic.DownCounter.Store(0)
-				if vc.users.uidMap[email] == 0 {
-					c.Delete(email)
-					return true
-				}
-				trafficSlice = append(trafficSlice, panel.UserTraffic{
-					UID:      vc.users.uidMap[email],
-					Upload:   up,
-					Download: down,
-				})
+			if traffic.UpCounter.Load()+traffic.DownCounter.Load() <= threshold {
+				return true
+			}
+			uid := vc.users.uidMap[email]
+			if uid == 0 {
+				c.Delete(email)
+				return true
+			}
+			up, down := traffic.Drain()
+			if up+down > 0 {
+				add(panel.UserTraffic{UID: uid, Upload: up, Download: down})
 			}
 			return true
 		})
-		if len(trafficSlice) == 0 {
-			return nil, nil
-		}
-		return trafficSlice, nil
 	}
-	return nil, nil
+	if len(order) == 0 {
+		return nil, nil
+	}
+	trafficSlice := make([]panel.UserTraffic, 0, len(order))
+	for _, uid := range order {
+		trafficSlice = append(trafficSlice, *byUID[uid])
+	}
+	return trafficSlice, nil
+}
+
+// RestoreUserTraffic keeps traffic from a failed report so the next report
+// retries it.
+func (vc *V2Core) RestoreUserTraffic(tag string, traffic []panel.UserTraffic) {
+	if len(traffic) == 0 {
+		return
+	}
+	vc.users.mapLock.Lock()
+	defer vc.users.mapLock.Unlock()
+	for _, t := range traffic {
+		vc.users.addPendingLocked(tag, t)
+	}
+}
+
+func (u *UserMap) addPendingLocked(tag string, t panel.UserTraffic) {
+	if u.pending == nil {
+		u.pending = make(map[string][]panel.UserTraffic)
+	}
+	list := u.pending[tag]
+	for i := range list {
+		if list[i].UID == t.UID {
+			list[i].Upload += t.Upload
+			list[i].Download += t.Download
+			return
+		}
+	}
+	u.pending[tag] = append(list, t)
 }
 
 func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
-	v.users.mapLock.Lock()
-	defer v.users.mapLock.Unlock()
-	for i := range p.Users {
-		v.users.uidMap[format.UserTag(p.Tag, p.Users[i].Uuid)] = p.Users[i].Id
-	}
 	var users []*protocol.User
 	switch p.NodeInfo.Type {
 	case "vmess":
@@ -133,20 +185,66 @@ func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 	if err != nil {
 		return 0, fmt.Errorf("get user manager error: %s", err)
 	}
-	for _, u := range users {
+	v.users.mapLock.Lock()
+	defer v.users.mapLock.Unlock()
+	failed := &UserErrors{}
+	for i, u := range users {
+		if u == nil {
+			failed.add(p.Users[i].Uuid, errors.New("invalid account"))
+			continue
+		}
 		mUser, err := u.ToMemoryUser()
 		if err != nil {
-			return 0, err
+			failed.add(p.Users[i].Uuid, err)
+			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		err = man.AddUser(ctx, mUser)
 		cancel()
 		if err != nil {
-			return 0, err
+			failed.add(p.Users[i].Uuid, err)
+			continue
 		}
+		v.users.uidMap[u.Email] = p.Users[i].Id
 		v.dispatcher.RegisterUser(mUser)
+		added++
 	}
-	return len(users), nil
+	if len(failed.Failed) > 0 {
+		return added, failed
+	}
+	return added, nil
+}
+
+// UserErrors lists the users (by UUID) the core rejected, so callers can
+// retry just those on the next sync.
+type UserErrors struct {
+	Failed map[string]error
+}
+
+func (e *UserErrors) add(uuid string, err error) {
+	if e.Failed == nil {
+		e.Failed = make(map[string]error)
+	}
+	e.Failed[uuid] = err
+}
+
+func (e *UserErrors) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d user(s) rejected", len(e.Failed))
+	n := 0
+	for uuid, err := range e.Failed {
+		if n == 3 {
+			b.WriteString(", ...")
+			break
+		}
+		short := uuid
+		if len(short) > 8 {
+			short = short[:8]
+		}
+		fmt.Fprintf(&b, "; %s: %v", short, err)
+		n++
+	}
+	return b.String()
 }
 
 func buildVmessUsers(tag string, userInfo []panel.UserInfo) (users []*protocol.User) {
@@ -236,6 +334,11 @@ func buildSSUser(tag string, userInfo *panel.UserInfo, cypher string, serverKey 
 			keyLength = 32
 		case "2022-blake3-chacha20-poly1305":
 			keyLength = 32
+		}
+		if keyLength == 0 || len(userInfo.Uuid) < keyLength {
+			// Unknown 2022 cipher or a malformed UUID from the panel: skip the
+			// user instead of panicking on the slice below.
+			return nil
 		}
 		ssAccount := &shadowsocks_2022.Account{
 			Key: base64.StdEncoding.EncodeToString([]byte(userInfo.Uuid[:keyLength])),

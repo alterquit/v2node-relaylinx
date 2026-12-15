@@ -2,51 +2,71 @@ package conf
 
 import (
 	"fmt"
-	"log"
+	"path/filepath"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
+	log "github.com/sirupsen/logrus"
 )
 
+// Watch calls reload after the config file changes.
+//
+// The directory is watched rather than the file itself: editors and the
+// install script replace the file (write to a temp file, then rename), which
+// silently ended a watch placed on the old inode. Bursts of events are
+// debounced into a single reload, and the file is only read by the reload
+// itself (the old watcher also re-parsed it here, racing with the main
+// goroutine on the shared *Conf).
 func (p *Conf) Watch(filePath string, reload func()) error {
+	abs, err := filepath.Abs(filePath)
+	if err != nil {
+		return fmt.Errorf("resolve config path error: %s", err)
+	}
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		return fmt.Errorf("new watcher error: %s", err)
 	}
+	if err := watcher.Add(filepath.Dir(abs)); err != nil {
+		watcher.Close()
+		return fmt.Errorf("watch file error: %s", err)
+	}
+	const debounce = 3 * time.Second
 	go func() {
-		var pre time.Time
 		defer watcher.Close()
+		var timer *time.Timer
+		var fire <-chan time.Time
 		for {
 			select {
-			case e := <-watcher.Events:
-				if e.Has(fsnotify.Chmod) {
+			case e, ok := <-watcher.Events:
+				if !ok {
+					return
+				}
+				if filepath.Clean(e.Name) != abs || e.Has(fsnotify.Chmod) && !e.Has(fsnotify.Write) {
 					continue
 				}
-				if pre.Add(10 * time.Second).After(time.Now()) {
-					continue
-				}
-				pre = time.Now()
-				go func() {
-					time.Sleep(5 * time.Second)
-					log.Println("config file changed, reloading...")
-					*p = *New()
-					err := p.LoadFromPath(filePath)
-					if err != nil {
-						log.Printf("reload config error: %s", err)
+				if timer == nil {
+					timer = time.NewTimer(debounce)
+				} else {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
 					}
-					reload()
-					log.Println("reload config success")
-				}()
-			case err := <-watcher.Errors:
-				if err != nil {
-					log.Printf("File watcher error: %s", err)
+					timer.Reset(debounce)
 				}
+				fire = timer.C
+			case <-fire:
+				fire = nil
+				log.Info("Config file changed, reloading")
+				reload()
+			case err, ok := <-watcher.Errors:
+				if !ok {
+					return
+				}
+				log.WithError(err).Warn("Config file watcher error")
 			}
 		}
 	}()
-	err = watcher.Add(filePath)
-	if err != nil {
-		return fmt.Errorf("watch file error: %s", err)
-	}
 	return nil
 }

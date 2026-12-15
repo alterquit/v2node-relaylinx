@@ -88,10 +88,12 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 						AcceptProxyProtocol: n.AcceptProxyProtocol,
 					},
 				}
-			} else {
+			} else if in.StreamSetting.SocketSettings == nil {
 				in.StreamSetting.SocketSettings = &coreConf.SocketConfig{
 					AcceptProxyProtocol: n.AcceptProxyProtocol,
 				}
+			} else {
+				in.StreamSetting.SocketSettings.AcceptProxyProtocol = n.AcceptProxyProtocol
 			}
 		}
 	}
@@ -141,9 +143,12 @@ func buildInbound(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerCon
 			in.StreamSetting.TLSSettings = &coreConf.TLSConfig{
 				Certs: []*coreConf.TLSCertConfig{
 					{
-						CertFile:     nodeInfo.Common.CertInfo.CertFile,
-						KeyFile:      nodeInfo.Common.CertInfo.KeyFile,
-						OcspStapling: 3600,
+						// No OcspStapling: Xray already re-reads certificate files
+						// every hour (so renewals are picked up), and the OCSP fetch
+						// it added only produced hourly warnings since Let's Encrypt
+						// shut down its OCSP service in 2025.
+						CertFile: nodeInfo.Common.CertInfo.CertFile,
+						KeyFile:  nodeInfo.Common.CertInfo.KeyFile,
 					},
 				},
 				RejectUnknownSNI: nodeInfo.Common.CertInfo.RejectUnknownSni,
@@ -454,7 +459,13 @@ func buildHysteria2(nodeInfo *panel.NodeInfo, inbound *coreConf.InboundDetourCon
 		}
 	}
 	if s.Obfs != "" && s.ObfsPassword != "" {
-		rawobfsJSON := json.RawMessage(fmt.Sprintf(`{"password":"%s"}`, s.ObfsPassword))
+		// Marshal instead of formatting by hand: a password containing a quote
+		// or backslash used to produce invalid (or injected) JSON.
+		obfsJSON, err := json.Marshal(map[string]string{"password": s.ObfsPassword})
+		if err != nil {
+			return fmt.Errorf("marshal hysteria2 obfs settings error: %s", err)
+		}
+		rawobfsJSON := json.RawMessage(obfsJSON)
 		finalmask.Udp = []conf.Mask{
 			{
 				Type:     s.Obfs,

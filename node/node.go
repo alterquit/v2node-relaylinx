@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	log "github.com/sirupsen/logrus"
@@ -49,13 +50,17 @@ func (n *Node) Start(nodes []conf.NodeConfig, core *core.V2Core) error {
 }
 
 func (n *Node) Close() error {
-	var err error
+	var errs []error
 	for _, c := range n.controllers {
-		if err = c.Close(); err != nil {
+		if c == nil {
+			continue
+		}
+		// Keep closing the others so each one still reports its traffic.
+		if err := c.Close(); err != nil {
 			log.Errorf("close controller failed: %v", err)
-			return err
+			errs = append(errs, err)
 		}
 	}
 	n.controllers = nil
-	return nil
+	return errors.Join(errs...)
 }

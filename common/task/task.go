@@ -9,6 +9,11 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+// maxConsecutiveTimeouts is how many runs in a row may time out before the
+// task asks for a full reload. A single slow panel response no longer restarts
+// the whole core (which drops every user's connections).
+const maxConsecutiveTimeouts = 3
+
 type Task struct {
 	Name     string
 	Interval time.Duration
@@ -17,6 +22,8 @@ type Task struct {
 	Running  bool
 	ReloadCh chan struct{}
 	Stop     chan struct{}
+
+	timeouts int
 }
 
 func (t *Task) Start(first bool) error {
@@ -25,35 +32,44 @@ func (t *Task) Start(first bool) error {
 		t.Access.Unlock()
 		return nil
 	}
+	if t.Interval <= 0 {
+		t.Interval = time.Minute
+	}
 	t.Running = true
 	t.Stop = make(chan struct{})
+	stop := t.Stop
 	t.Access.Unlock()
 	go func() {
 		timer := time.NewTimer(t.Interval)
 		defer timer.Stop()
 		if first {
-			if err := t.ExecuteWithTimeout(); err != nil {
-				return
-			}
+			t.run()
 		}
-
 		for {
 			timer.Reset(t.Interval)
 			select {
 			case <-timer.C:
-				// continue
-			case <-t.Stop:
+			case <-stop:
 				return
 			}
-
-			if err := t.ExecuteWithTimeout(); err != nil {
-				log.Errorf("Task %s execution error: %v", t.Name, err)
+			select {
+			case <-stop:
 				return
+			default:
 			}
+			t.run()
 		}
 	}()
-
 	return nil
+}
+
+// run executes the task once. Errors are logged and the schedule continues:
+// previously any error ended the loop for good (e.g. certificate renewal or
+// user sync silently stopped until the next restart).
+func (t *Task) run() {
+	if err := t.ExecuteWithTimeout(); err != nil {
+		log.Errorf("Task %s execution error: %v", t.Name, err)
+	}
 }
 
 func (t *Task) ExecuteWithTimeout() error {
@@ -67,17 +83,22 @@ func (t *Task) ExecuteWithTimeout() error {
 
 	select {
 	case <-ctx.Done():
-		log.Errorf("Task %s execution timed out, reloading", t.Name)
+		t.timeouts++
+		if t.timeouts < maxConsecutiveTimeouts {
+			log.Warnf("Task %s execution timed out (%d/%d)", t.Name, t.timeouts, maxConsecutiveTimeouts)
+			return nil
+		}
+		t.timeouts = 0
+		log.Errorf("Task %s timed out %d times in a row, reloading", t.Name, maxConsecutiveTimeouts)
 		if t.ReloadCh != nil {
 			select {
 			case t.ReloadCh <- struct{}{}:
 			default:
 			}
-		} else {
-			log.Panic("Reload failed")
 		}
 		return nil
 	case err := <-done:
+		t.timeouts = 0
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil
 		}
@@ -96,5 +117,5 @@ func (t *Task) safeStop() {
 
 func (t *Task) Close() {
 	t.safeStop()
-	log.Warningf("Task %s stopped", t.Name)
+	log.Debugf("Task %s stopped", t.Name)
 }

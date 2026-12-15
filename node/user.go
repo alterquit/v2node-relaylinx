@@ -8,28 +8,53 @@ import (
 	panel "github.com/wyx2685/v2node/api/v2board"
 )
 
-func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
-	var reportmin = 0
-	var devicemin = 0
-	if c.info.Common.BaseConfig != nil {
+func (c *Controller) reportThresholds() (reportmin, devicemin int) {
+	if c.info != nil && c.info.Common != nil && c.info.Common.BaseConfig != nil {
 		reportmin = c.info.Common.BaseConfig.NodeReportMinTraffic
 		devicemin = c.info.Common.BaseConfig.DeviceOnlineMinTraffic
 	}
+	return
+}
+
+// pushUserTraffic drains the counters and reports them. On failure the batch
+// is kept for the next report when the panel certainly did not apply it (an
+// error status or no connection); after an ambiguous failure, such as a
+// timeout once the request was sent, it is dropped so the panel never counts
+// the same traffic twice.
+func (c *Controller) pushUserTraffic(ctx context.Context, reportmin int) ([]panel.UserTraffic, error) {
 	userTraffic, _ := c.server.GetUserTrafficSlice(c.tag, reportmin)
-	if len(userTraffic) > 0 {
-		err = c.apiClient.ReportUserTraffic(ctx, userTraffic)
-		if err != nil {
-			log.WithFields(log.Fields{
-				"tag": c.tag,
-				"err": err,
-			}).Info("Report user traffic failed")
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return err
-			}
-		} else {
-			log.WithField("tag", c.tag).Infof("Report %d users traffic", len(userTraffic))
-			//log.WithField("tag", c.tag).Debugf("User traffic: %+v", userTraffic)
-		}
+	if len(userTraffic) == 0 {
+		return nil, nil
+	}
+	err := c.apiClient.ReportUserTraffic(ctx, userTraffic)
+	if err == nil {
+		log.WithField("tag", c.tag).Infof("Report %d users traffic", len(userTraffic))
+		return userTraffic, nil
+	}
+	if panel.RequestNotDelivered(err) {
+		c.server.RestoreUserTraffic(c.tag, userTraffic)
+		log.WithFields(log.Fields{"tag": c.tag, "err": err}).
+			Warnf("Report user traffic failed, keeping %d users' traffic for the next report", len(userTraffic))
+	} else {
+		log.WithFields(log.Fields{"tag": c.tag, "err": err}).
+			Errorf("Report user traffic failed after sending; not resending %d users' traffic to avoid double counting", len(userTraffic))
+	}
+	return userTraffic, err
+}
+
+// flushUserTraffic is the final report made when the controller stops.
+func (c *Controller) flushUserTraffic(ctx context.Context) error {
+	// Report everything, including users below the usual threshold, since
+	// the counters are about to be discarded.
+	_, err := c.pushUserTraffic(ctx, 0)
+	return err
+}
+
+func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
+	reportmin, devicemin := c.reportThresholds()
+	userTraffic, err := c.pushUserTraffic(ctx, reportmin)
+	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return err
 	}
 
 	if onlineDevice, err := c.limiter.GetOnlineDevice(); err != nil {

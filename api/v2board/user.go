@@ -9,6 +9,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 
+	"github.com/sirupsen/logrus"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
@@ -32,7 +33,11 @@ type AliveMap struct {
 	Alive map[int]int `json:"alive"`
 }
 
-// GetUserList will pull user from v2board
+// GetUserList pulls the node's users from v2board.
+//
+// It returns (nil, nil) when the list has not changed since the last call
+// (HTTP 304). A changed list is always non-nil, even when it is empty, so the
+// caller can tell "no change" apart from "the panel removed every user".
 func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 	const path = "/api/v1/server/UniProxy/user"
 	r, err := c.client.R().
@@ -42,7 +47,7 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 		SetDoNotParseResponse(true).
 		Get(path)
 	if err != nil {
-		return nil, err
+		return nil, c.redact(err)
 	}
 	if r == nil || r.RawResponse == nil {
 		return nil, fmt.Errorf("received nil response or raw response")
@@ -51,6 +56,9 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 
 	if r.StatusCode() == 304 {
 		return nil, nil
+	}
+	if code := r.StatusCode(); code < 200 || code >= 300 {
+		return nil, &StatusError{Path: path, Code: code}
 	}
 	userlist := &UserListBody{}
 	if strings.Contains(r.Header().Get("Content-Type"), "application/x-msgpack") {
@@ -88,14 +96,19 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 			userlist.Users = append(userlist.Users, u)
 		}
 	}
+	if userlist.Users == nil {
+		userlist.Users = []UserInfo{}
+	}
 	c.userEtag = r.Header().Get("ETag")
 	return userlist.Users, nil
 }
 
-// GetUserAlive will fetch the alive_ip count for users
+// GetUserAlive fetches the panel's online-IP count per user. Errors other
+// than cancellation fail open (empty map) so a panel hiccup never blocks
+// users through the device limit.
 func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
-	c.AliveMap = &AliveMap{}
 	const path = "/api/v1/server/UniProxy/alivelist"
+	alive := &AliveMap{}
 	r, err := c.client.R().
 		SetContext(ctx).
 		ForceContentType("application/json").
@@ -104,20 +117,20 @@ func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
-		c.AliveMap.Alive = make(map[int]int)
-		return c.AliveMap.Alive, nil
+		return make(map[int]int), nil
 	}
-	if r == nil || r.RawResponse == nil || r.StatusCode() >= 399 {
-		c.AliveMap.Alive = make(map[int]int)
-		return c.AliveMap.Alive, nil
+	if r == nil || r.StatusCode() >= 300 {
+		return make(map[int]int), nil
 	}
-	defer r.RawResponse.Body.Close()
-	if err := json.Unmarshal(r.Body(), c.AliveMap); err != nil {
-		fmt.Printf("unmarshal user alive list error: %s", err)
-		c.AliveMap.Alive = make(map[int]int)
+	if err := json.Unmarshal(r.Body(), alive); err != nil {
+		logrus.WithError(err).Warn("unmarshal user alive list error")
+		return make(map[int]int), nil
 	}
-
-	return c.AliveMap.Alive, nil
+	if alive.Alive == nil {
+		alive.Alive = make(map[int]int)
+	}
+	c.AliveMap = alive
+	return alive.Alive, nil
 }
 
 type UserTraffic struct {
@@ -133,28 +146,26 @@ func (c *Client) ReportUserTraffic(ctx context.Context, userTraffic []UserTraffi
 		data[userTraffic[i].UID] = []int64{userTraffic[i].Upload, userTraffic[i].Download}
 	}
 	const path = "/api/v1/server/UniProxy/push"
-	_, err := c.client.R().
+	r, err := c.client.R().
 		SetContext(ctx).
 		SetBody(data).
 		ForceContentType("application/json").
 		Post(path)
 	if err != nil {
-		return err
+		return c.redact(err)
 	}
-	return nil
+	return c.checkStatus(path, r)
 }
 
 func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data *map[int][]string) error {
 	const path = "/api/v1/server/UniProxy/alive"
-	_, err := c.client.R().
+	r, err := c.client.R().
 		SetContext(ctx).
 		SetBody(data).
 		ForceContentType("application/json").
 		Post(path)
-
 	if err != nil {
-		return err
+		return c.redact(err)
 	}
-
-	return nil
+	return c.checkStatus(path, r)
 }

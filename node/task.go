@@ -48,6 +48,22 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 	}
 }
 
+// withoutFailed drops users the core rejected from the remembered list, so
+// they show up as "added" again and are retried on the next sync.
+func withoutFailed(users []panel.UserInfo, err error) []panel.UserInfo {
+	var ue *vCore.UserErrors
+	if !errors.As(err, &ue) || len(ue.Failed) == 0 {
+		return users
+	}
+	kept := make([]panel.UserInfo, 0, len(users))
+	for _, u := range users {
+		if _, failed := ue.Failed[u.Uuid]; !failed {
+			kept = append(kept, u)
+		}
+	}
+	return kept
+}
+
 func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 	// get node info
 	newN, err := c.apiClient.GetNodeInfo(ctx)
@@ -62,17 +78,17 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 		return nil
 	}
 	if newN != nil {
-		log.WithFields(log.Fields{
-			"tag": c.tag,
-		}).Error("Got new node info, reload")
+		log.WithField("tag", c.tag).Info("Got new node info, reload")
 		if c.server.ReloadCh != nil {
 			select {
 			case c.server.ReloadCh <- struct{}{}:
 			default:
 			}
 		} else {
-			log.Panic("Reload failed")
+			log.WithField("tag", c.tag).Error("Node info changed but no reload channel is set")
 		}
+		// The whole node is about to be rebuilt; syncing users now is wasted work.
+		return nil
 	}
 	log.WithField("tag", c.tag).Debug("Node info no change")
 
@@ -103,38 +119,36 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 
 	// update alive list
 	if newA != nil {
-		c.limiter.AliveList = newA
+		c.limiter.SetAliveList(newA)
 	}
-	// node no changed, check users
-	if len(newU) == 0 {
+	// nil means HTTP 304 (unchanged); an empty, non-nil list means the panel
+	// really has no users for this node any more and they must be removed.
+	if newU == nil {
 		log.WithField("tag", c.tag).Debug("User list no change")
 		return nil
 	}
 	deleted, added, modified := compareUserList(c.userList, newU)
 	if len(deleted) > 0 {
-		// have deleted users
-		err = c.server.DelUsers(deleted, c.tag, c.info)
-		if err != nil {
+		// have deleted users; errors are per user and do not abort the sync
+		if err := c.server.DelUsers(deleted, c.tag, c.info); err != nil {
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
 			}).Error("Delete users failed")
-			return nil
 		}
 	}
 	if len(added) > 0 {
 		// have added users
-		_, err = c.server.AddUsers(&vCore.AddUsersParams{
+		if _, err := c.server.AddUsers(&vCore.AddUsersParams{
 			Tag:      c.tag,
 			NodeInfo: c.info,
 			Users:    added,
-		})
-		if err != nil {
+		}); err != nil {
 			log.WithFields(log.Fields{
 				"tag": c.tag,
 				"err": err,
 			}).Error("Add users failed")
-			return nil
+			newU = withoutFailed(newU, err)
 		}
 	}
 	if len(added) > 0 || len(deleted) > 0 || len(modified) > 0 {

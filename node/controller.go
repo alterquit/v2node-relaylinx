@@ -2,8 +2,8 @@ package node
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
@@ -56,8 +56,13 @@ func (c *Controller) Start(x *core.V2Core) error {
 	if err != nil {
 		return fmt.Errorf("get user list error: %s", err)
 	}
+	if c.userList == nil {
+		c.userList = []panel.UserInfo{}
+	}
 	if len(c.userList) == 0 {
-		return errors.New("add users error: not have any user")
+		// Start anyway: users assigned later are picked up by the next sync,
+		// instead of the service failing and restarting in a loop.
+		log.WithField("tag", node.Tag).Warn("Panel returned no users for this node yet")
 	}
 	c.aliveMap, err = c.apiClient.GetUserAlive(context.Background())
 	if err != nil {
@@ -85,7 +90,13 @@ func (c *Controller) Start(x *core.V2Core) error {
 		NodeInfo: node,
 	})
 	if err != nil {
-		return fmt.Errorf("add users error: %s", err)
+		if added == 0 && len(c.userList) > 0 {
+			return fmt.Errorf("add users error: %s", err)
+		}
+		// Some users were rejected by the core (e.g. malformed keys); serve
+		// the rest rather than taking the whole node down.
+		log.WithField("tag", c.tag).WithError(err).Warn("Some users could not be added")
+		c.userList = withoutFailed(c.userList, err)
 	}
 	log.WithField("tag", c.tag).Infof("Added %d new users", added)
 	c.info = node
@@ -95,7 +106,6 @@ func (c *Controller) Start(x *core.V2Core) error {
 
 // Close implement the Close() function of the service interface
 func (c *Controller) Close() error {
-	limiter.DeleteLimiter(c.tag)
 	if c.nodeInfoMonitorPeriodic != nil {
 		c.nodeInfoMonitorPeriodic.Close()
 	}
@@ -105,6 +115,20 @@ func (c *Controller) Close() error {
 	if c.renewCertPeriodic != nil {
 		c.renewCertPeriodic.Close()
 	}
+	if c.server == nil {
+		return nil
+	}
+	// Push the traffic counted since the last report before the counters go
+	// away with the core. Without this every reload or restart silently lost
+	// up to one push interval of traffic for all users.
+	if c.limiter != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := c.flushUserTraffic(ctx); err != nil {
+			log.WithField("tag", c.tag).WithError(err).Warn("Final traffic report failed")
+		}
+		cancel()
+	}
+	limiter.DeleteLimiter(c.tag)
 	err := c.server.DelNode(c.tag)
 	if err != nil {
 		return fmt.Errorf("del node error: %s", err)

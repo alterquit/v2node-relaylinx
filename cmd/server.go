@@ -1,13 +1,16 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
-	_ "net/http/pprof"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"runtime"
 	"syscall"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -39,19 +42,11 @@ func init() {
 	command.AddCommand(&serverCommand)
 }
 
-func serverHandle(_ *cobra.Command, _ []string) {
-	showVersion()
-	c := conf.New()
-	err := c.LoadFromPath(config)
-	log.SetFormatter(&log.TextFormatter{
-		DisableTimestamp: true,
-		DisableQuote:     true,
-		PadLevelText:     false,
-	})
-	if err != nil {
-		log.WithField("err", err).Error("Load config file failed")
-		return
-	}
+var logFile *os.File
+
+// applyLogConfig sets the log level and output. If the log file cannot be
+// opened the current output is kept (the old code then logged to a nil file).
+func applyLogConfig(c *conf.Conf) {
 	switch c.LogConfig.Level {
 	case "debug":
 		log.SetLevel(log.DebugLevel)
@@ -62,21 +57,62 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	case "error":
 		log.SetLevel(log.ErrorLevel)
 	}
-	if c.LogConfig.Output != "" {
-		f, err := os.OpenFile(c.LogConfig.Output, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-		if err != nil {
-			log.WithField("err", err).Error("Open log file failed, using stdout instead")
+	if c.LogConfig.Output == "" {
+		if logFile != nil {
+			log.SetOutput(os.Stdout)
+			logFile.Close()
+			logFile = nil
 		}
-		log.SetOutput(f)
+		return
 	}
-	// Enable pprof if configured
+	f, err := os.OpenFile(c.LogConfig.Output, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		log.WithField("err", err).Error("Open log file failed, keeping the current log output")
+		return
+	}
+	log.SetOutput(io.Writer(f))
+	if logFile != nil {
+		logFile.Close()
+	}
+	logFile = f
+}
+
+func startPprof(port int) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	srv := &http.Server{
+		// Loopback only: profiles expose memory contents.
+		Addr:              fmt.Sprintf("127.0.0.1:%d", port),
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		log.Infof("Starting pprof server on 127.0.0.1:%d", port)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.WithField("err", err).Error("pprof server failed")
+		}
+	}()
+}
+
+func serverHandle(_ *cobra.Command, _ []string) {
+	showVersion()
+	log.SetFormatter(&log.TextFormatter{
+		DisableTimestamp: true,
+		DisableQuote:     true,
+		PadLevelText:     false,
+	})
+	c := conf.New()
+	if err := c.LoadFromPath(config); err != nil {
+		log.WithField("err", err).Error("Load config file failed")
+		os.Exit(1)
+	}
+	applyLogConfig(c)
 	if c.PprofPort != 0 {
-		go func() {
-			log.Infof("Starting pprof server on :%d", c.PprofPort)
-			if err := http.ListenAndServe(fmt.Sprintf("127.0.0.1:%d", c.PprofPort), nil); err != nil {
-				log.WithField("err", err).Error("pprof server failed")
-			}
-		}()
+		startPprof(c.PprofPort)
 	}
 	//init limiter
 	limiter.Init()
@@ -84,24 +120,22 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	nodes, err := node.New(c.NodeConfigs)
 	if err != nil {
 		log.WithField("err", err).Error("Get node info failed")
-		return
+		os.Exit(1)
 	}
 	log.Info("Got nodes info from server")
 	//core
 	var reloadCh = make(chan struct{}, 1)
 	v2core := core.New(c)
 	v2core.ReloadCh = reloadCh
-	err = v2core.Start(nodes.NodeInfos)
-	if err != nil {
+	if err = v2core.Start(nodes.NodeInfos); err != nil {
 		log.WithField("err", err).Error("Start core failed")
-		return
+		os.Exit(1)
 	}
-	defer v2core.Close()
 	//node
-	err = nodes.Start(c.NodeConfigs, v2core)
-	if err != nil {
+	if err = nodes.Start(c.NodeConfigs, v2core); err != nil {
 		log.WithField("err", err).Error("Run nodes failed")
-		return
+		shutdown(nodes, v2core)
+		os.Exit(1)
 	}
 	log.Info("Nodes started")
 	if watch {
@@ -114,30 +148,76 @@ func serverHandle(_ *cobra.Command, _ []string) {
 		})
 		if err != nil {
 			log.WithField("err", err).Error("start watch failed")
-			return
 		}
 	}
 	// clear memory
 	runtime.GC()
 
 	osSignals := make(chan os.Signal, 1)
-	signal.Notify(osSignals, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(osSignals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 
 	for {
 		select {
-		case <-osSignals:
+		case sig := <-osSignals:
+			if sig == syscall.SIGHUP {
+				select {
+				case reloadCh <- struct{}{}:
+				default:
+				}
+				continue
+			}
 			log.Info("收到退出信号，正在关闭程序...")
+			// Stop cleanly so the last traffic counts are reported to the panel.
+			done := make(chan struct{})
+			go func() {
+				shutdown(nodes, v2core)
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(20 * time.Second):
+				log.Warn("Shutdown timed out")
+			}
 			os.Exit(0)
 		case <-reloadCh:
 			log.Info("收到重启信号，正在重新加载配置...")
 			if err := reload(config, &nodes, &v2core); err != nil {
-				log.WithField("err", err).Panic("重启失败")
+				var fatal *fatalReloadError
+				if errors.As(err, &fatal) {
+					// The old core is already gone: exit so the service
+					// manager restarts v2node from a clean state.
+					log.WithField("err", err).Fatal("重启失败")
+				}
+				log.WithField("err", err).Error("重启失败，继续使用当前配置运行")
+				continue
 			}
 			log.Info("重启成功")
 		}
 	}
 }
 
+func shutdown(nodes *node.Node, v2core *core.V2Core) {
+	if nodes != nil {
+		if err := nodes.Close(); err != nil {
+			log.WithField("err", err).Warn("Close nodes failed")
+		}
+	}
+	if v2core != nil {
+		if err := v2core.Close(); err != nil {
+			log.WithField("err", err).Warn("Close core failed")
+		}
+	}
+}
+
+type fatalReloadError struct{ err error }
+
+func (e *fatalReloadError) Error() string { return e.err.Error() }
+func (e *fatalReloadError) Unwrap() error { return e.err }
+
+// reload rebuilds the core and nodes from the config file. Everything that
+// can fail without side effects (parsing the config, fetching node info from
+// the panel) happens before the running instance is stopped, so a typo in
+// the config or a panel outage no longer takes a working node down.
 func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 	// Preserve old reload channel so new core continues to receive signals
 	var oldReloadCh chan struct{}
@@ -145,56 +225,31 @@ func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 		oldReloadCh = (*v2core).ReloadCh
 	}
 
-	if err := (*nodes).Close(); err != nil {
-		return err
-	}
-
-	if err := (*v2core).Close(); err != nil {
-		return err
-	}
-
 	newConf := conf.New()
 	if err := newConf.LoadFromPath(config); err != nil {
 		return err
 	}
-
-	switch newConf.LogConfig.Level {
-	case "debug":
-		log.SetLevel(log.DebugLevel)
-	case "info":
-		log.SetLevel(log.InfoLevel)
-	case "warn", "warning":
-		log.SetLevel(log.WarnLevel)
-	case "error":
-		log.SetLevel(log.ErrorLevel)
-	}
-	if newConf.LogConfig.Output != "" {
-		f, err := os.OpenFile(newConf.LogConfig.Output, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-		if err != nil {
-			log.WithField("err", err).Error("Open log file failed, using stdout instead")
-		} else {
-			// 关闭旧的日志文件（如果是文件）
-			if oldWriter, ok := log.StandardLogger().Out.(*os.File); ok && oldWriter != os.Stdout && oldWriter != os.Stderr {
-				oldWriter.Close()
-			}
-			log.SetOutput(f)
-		}
-	}
-
 	newNodes, err := node.New(newConf.NodeConfigs)
 	if err != nil {
-		return err
+		return fmt.Errorf("fetch node info: %w", err)
 	}
+
+	if err := (*nodes).Close(); err != nil {
+		log.WithField("err", err).Warn("Close nodes failed")
+	}
+	if err := (*v2core).Close(); err != nil {
+		log.WithField("err", err).Warn("Close core failed")
+	}
+	applyLogConfig(newConf)
 
 	newCore := core.New(newConf)
 	// Reattach reload channel
 	newCore.ReloadCh = oldReloadCh
 	if err := newCore.Start(newNodes.NodeInfos); err != nil {
-		return err
+		return &fatalReloadError{err}
 	}
-
 	if err := newNodes.Start(newConf.NodeConfigs, newCore); err != nil {
-		return err
+		return &fatalReloadError{err}
 	}
 
 	*nodes = newNodes

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"sync"
 
 	log "github.com/sirupsen/logrus"
@@ -37,7 +38,10 @@ type V2Core struct {
 }
 
 type UserMap struct {
-	uidMap  map[string]int
+	uidMap map[string]int
+	// pending holds traffic that still has to be reported: counts of users
+	// removed since the last report, and batches whose report failed.
+	pending map[string][]panel.UserTraffic
 	mapLock sync.RWMutex
 }
 
@@ -54,7 +58,11 @@ func New(config *conf.Conf) *V2Core {
 func (v *V2Core) Start(infos []*panel.NodeInfo) error {
 	v.access.Lock()
 	defer v.access.Unlock()
-	v.Server = getCore(v.Config, infos)
+	server, err := getCore(v.Config, infos)
+	if err != nil {
+		return err
+	}
+	v.Server = server
 	if err := v.Server.Start(); err != nil {
 		return err
 	}
@@ -71,14 +79,15 @@ func (v *V2Core) Close() error {
 	v.ihm = nil
 	v.ohm = nil
 	v.dispatcher = nil
-	err := v.Server.Close()
-	if err != nil {
-		return err
+	if v.Server == nil {
+		return nil
 	}
-	return nil
+	err := v.Server.Close()
+	v.Server = nil
+	return err
 }
 
-func getCore(c *conf.Conf, infos []*panel.NodeInfo) *core.Instance {
+func getCore(c *conf.Conf, infos []*panel.NodeInfo) (*core.Instance, error) {
 	// Log Config
 	coreLogConfig := &coreConf.LogConfig{
 		LogLevel:  c.LogConfig.Level,
@@ -88,7 +97,7 @@ func getCore(c *conf.Conf, infos []*panel.NodeInfo) *core.Instance {
 	// Custom config
 	dnsConfig, outBoundConfig, routeConfig, err := GetCustomConfig(infos)
 	if err != nil {
-		log.WithField("err", err).Panic("failed to build custom config")
+		return nil, fmt.Errorf("failed to build custom config: %w", err)
 	}
 	// Inbound config
 	var inBoundConfig []*core.InboundHandlerConfig
@@ -105,11 +114,15 @@ func getCore(c *conf.Conf, infos []*panel.NodeInfo) *core.Instance {
 	}
 	corePolicyConfig := &coreConf.PolicyConfig{}
 	corePolicyConfig.Levels = map[uint32]*coreConf.Policy{0: levelPolicyConfig}
-	policyConfig, _ := corePolicyConfig.Build()
+	policyConfig, err := corePolicyConfig.Build()
+	if err != nil {
+		return nil, fmt.Errorf("failed to build policy config: %w", err)
+	}
+	logConfig := coreLogConfig.Build()
 	// Build Xray conf
 	config := &core.Config{
 		App: []*serial.TypedMessage{
-			serial.ToTypedMessage(coreLogConfig.Build()),
+			serial.ToTypedMessage(logConfig),
 			serial.ToTypedMessage(&dispatcher.Config{}),
 			serial.ToTypedMessage(&stats.Config{}),
 			serial.ToTypedMessage(&proxyman.InboundConfig{}),
@@ -123,8 +136,8 @@ func getCore(c *conf.Conf, infos []*panel.NodeInfo) *core.Instance {
 	}
 	server, err := core.New(config)
 	if err != nil {
-		log.WithField("err", err).Panic("failed to create instance")
+		return nil, fmt.Errorf("failed to create instance: %w", err)
 	}
 	log.Info("Xray Core Version: ", core.Version())
-	return server
+	return server, nil
 }

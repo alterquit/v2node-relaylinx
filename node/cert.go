@@ -2,8 +2,9 @@ package node
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -33,6 +34,12 @@ func (c *Controller) renewCertTask(_ context.Context) error {
 
 func (c *Controller) requestCert() error {
 	cert := c.info.Common.CertInfo
+	switch cert.CertMode {
+	case "dns", "http", "self", "remote":
+		// v2node owns these key files. Older versions created them 0644;
+		// tighten existing ones so other local users cannot read the key.
+		tightenKeyPermissions(cert.KeyFile)
+	}
 	switch cert.CertMode {
 	case "none", "":
 	case "file":
@@ -78,10 +85,10 @@ func (c *Controller) requestCert() error {
 		if _, err := tls.X509KeyPair([]byte(cert.TlsCert), []byte(cert.TlsKey)); err != nil {
 			return fmt.Errorf("invalid remote certificate: %w", err)
 		}
-		if err := os.WriteFile(cert.CertFile, []byte(cert.TlsCert), 0644); err != nil {
+		if err := file.WriteFileAtomic(cert.CertFile, []byte(cert.TlsCert), 0o644); err != nil {
 			return fmt.Errorf("write remote cert error: %s", err)
 		}
-		if err := os.WriteFile(cert.KeyFile, []byte(cert.TlsKey), 0600); err != nil {
+		if err := file.WriteFileAtomic(cert.KeyFile, []byte(cert.TlsKey), 0o600); err != nil {
 			return fmt.Errorf("write remote key error: %s", err)
 		}
 
@@ -91,46 +98,50 @@ func (c *Controller) requestCert() error {
 	return nil
 }
 
+func tightenKeyPermissions(path string) {
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o077 == 0 {
+		return
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		log.WithError(err).WithField("file", path).Warn("Could not restrict private key permissions")
+	}
+}
+
+// generateSelfSslCertificate creates a self-signed ECDSA P-256 certificate.
+// ECDSA signatures are far cheaper than RSA-2048 during TLS handshakes, and
+// the private key is written with 0600 permissions (it used to be 0644).
 func generateSelfSslCertificate(domain, certPath, keyPath string) error {
-	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return err
+	}
 	tmpl := &x509.Certificate{
-		Version:      3,
-		SerialNumber: big.NewInt(time.Now().Unix()),
+		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName: domain,
 		},
 		DNSNames:              []string{domain},
 		BasicConstraintsValid: true,
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		NotBefore:             time.Now(),
+		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().AddDate(30, 0, 0),
 	}
-	cert, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	certDER, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(certPath, os.O_CREATE|os.O_RDWR, 0644)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
 		return err
 	}
-	err = pem.Encode(f, &pem.Block{
-		Type:  "CERTIFICATE",
-		Bytes: cert,
-	})
-	if err != nil {
+	if err := file.WriteFileAtomic(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certDER}), 0o644); err != nil {
 		return err
 	}
-	f, err = os.OpenFile(keyPath, os.O_CREATE|os.O_RDWR, 0644)
-	if err != nil {
-		return err
-	}
-	err = pem.Encode(f, &pem.Block{
-		Type:  "EC PRIVATE KEY",
-		Bytes: x509.MarshalPKCS1PrivateKey(key),
-	})
-	if err != nil {
-		return err
-	}
-	return nil
+	return file.WriteFileAtomic(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600)
 }

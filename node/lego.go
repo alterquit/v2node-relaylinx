@@ -40,7 +40,9 @@ func NewLego(config *panel.CertInfo) (*Lego, error) {
 		return nil, fmt.Errorf("create user error: %s", err)
 	}
 	c := lego.NewConfig(user)
-	c.Certificate.KeyType = certcrypto.RSA2048
+	// ECDSA P-256: much cheaper TLS handshakes than RSA-2048 on busy nodes and
+	// supported by every client that can speak these protocols.
+	c.Certificate.KeyType = certcrypto.EC256
 	client, err := lego.NewClient(c)
 	if err != nil {
 		return nil, err
@@ -54,16 +56,6 @@ func NewLego(config *panel.CertInfo) (*Lego, error) {
 		return nil, fmt.Errorf("set provider error: %s", err)
 	}
 	return &l, nil
-}
-
-func checkPath(p string) error {
-	if !file.IsExist(path.Dir(p)) {
-		err := os.MkdirAll(path.Dir(p), 0755)
-		if err != nil {
-			return fmt.Errorf("create dir error: %s", err)
-		}
-	}
-	return nil
 }
 
 func (l *Lego) SetProvider() error {
@@ -106,18 +98,20 @@ func (l *Lego) CreateCert() (err error) {
 }
 
 func (l *Lego) RenewCert() error {
-	file, err := os.ReadFile(l.config.CertFile)
+	certPEM, err := os.ReadFile(l.parseParams(l.config.CertFile))
 	if err != nil {
 		return fmt.Errorf("read cert file error: %s", err)
 	}
-	if e, err := l.CheckCert(file); !e {
-		return nil
-	} else if err != nil {
+	due, err := l.CheckCert(certPEM)
+	if err != nil {
 		return fmt.Errorf("check cert error: %s", err)
+	}
+	if !due {
+		return nil
 	}
 	res, err := l.client.Certificate.Renew(certificate.Resource{
 		Domain:      l.config.CertDomain,
-		Certificate: file,
+		Certificate: certPEM,
 	}, true, false, "")
 	if err != nil {
 		return err
@@ -129,40 +123,40 @@ func (l *Lego) RenewCert() error {
 	return nil
 }
 
-func (l *Lego) CheckCert(file []byte) (bool, error) {
-	cert, err := certcrypto.ParsePEMCertificate(file)
+// CheckCert reports whether the certificate should be renewed: when less than
+// a third of its lifetime is left (30 days for today's 90-day certificates,
+// and still sensible as CAs move to shorter lifetimes), or when it no longer
+// matches the configured domain.
+func (l *Lego) CheckCert(certPEM []byte) (bool, error) {
+	cert, err := certcrypto.ParsePEMCertificate(certPEM)
 	if err != nil {
 		return false, err
 	}
-	notAfter := int(time.Until(cert.NotAfter).Hours() / 24.0)
-	if notAfter > 30 {
-		return false, nil
+	if l.config.CertDomain != "" && cert.VerifyHostname(l.config.CertDomain) != nil {
+		return true, nil
 	}
-	return true, nil
+	return renewalDue(cert.NotBefore, cert.NotAfter, time.Now()), nil
 }
+
+func renewalDue(notBefore, notAfter, now time.Time) bool {
+	lifetime := notAfter.Sub(notBefore)
+	if lifetime <= 0 {
+		return true
+	}
+	return notAfter.Sub(now) < lifetime/3
+}
+
 func (l *Lego) parseParams(path string) string {
 	r := strings.NewReplacer("{domain}", l.config.CertDomain,
 		"{email}", l.config.Email)
 	return r.Replace(path)
 }
 func (l *Lego) writeCert(certificates *certificate.Resource) error {
-	err := checkPath(l.config.CertFile)
-	if err != nil {
-		return fmt.Errorf("check path error: %s", err)
-	}
-	err = os.WriteFile(l.parseParams(l.config.CertFile), certificates.Certificate, 0644)
-	if err != nil {
+	if err := file.WriteFileAtomic(l.parseParams(l.config.CertFile), certificates.Certificate, 0o644); err != nil {
 		return err
 	}
-	err = checkPath(l.config.KeyFile)
-	if err != nil {
-		return fmt.Errorf("check path error: %s", err)
-	}
-	err = os.WriteFile(l.parseParams(l.config.KeyFile), certificates.PrivateKey, 0644)
-	if err != nil {
-		return err
-	}
-	return nil
+	// The private key used to be written world-readable (0644).
+	return file.WriteFileAtomic(l.parseParams(l.config.KeyFile), certificates.PrivateKey, 0o600)
 }
 
 type User struct {
@@ -239,25 +233,29 @@ func EncodePrivate(privKey *ecdsa.PrivateKey) (string, error) {
 	return string(pemEncoded), nil
 }
 func (u *User) Save(path string) error {
-	err := checkPath(path)
-	if err != nil {
-		return fmt.Errorf("check path error: %s", err)
+	key, ok := u.key.(*ecdsa.PrivateKey)
+	if !ok {
+		return fmt.Errorf("unexpected ACME account key type %T", u.key)
 	}
-	u.KeyEncoded, _ = EncodePrivate(u.key.(*ecdsa.PrivateKey))
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	encoded, err := EncodePrivate(key)
 	if err != nil {
 		return err
 	}
-	err = json.NewEncoder(f).Encode(u)
+	u.KeyEncoded = encoded
+	data, err := json.Marshal(u)
+	u.KeyEncoded = ""
 	if err != nil {
 		return fmt.Errorf("marshal json error: %s", err)
 	}
-	u.KeyEncoded = ""
-	return nil
+	// Holds the ACME account private key: owner-only.
+	return file.WriteFileAtomic(path, data, 0o600)
 }
 
 func (u *User) DecodePrivate(pemEncodedPriv string) (*ecdsa.PrivateKey, error) {
 	blockPriv, _ := pem.Decode([]byte(pemEncodedPriv))
+	if blockPriv == nil {
+		return nil, fmt.Errorf("no PEM data in ACME account key")
+	}
 	x509EncodedPriv := blockPriv.Bytes
 	privateKey, err := x509.ParseECPrivateKey(x509EncodedPriv)
 	return privateKey, err

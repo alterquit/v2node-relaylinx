@@ -138,6 +138,21 @@ func (*DefaultDispatcher) Type() interface{} {
 	return routing.DispatcherType()
 }
 
+// TrafficCounter returns the per-inbound traffic counter, creating it once.
+// LoadOrStore avoids the race where two first connections on the same inbound
+// each stored a fresh counter and the bytes counted on the loser were lost.
+func (d *DefaultDispatcher) TrafficCounter(tag string) *counter.TrafficCounter {
+	if c, ok := d.Counter.Load(tag); ok {
+		return c.(*counter.TrafficCounter)
+	}
+	c, _ := d.Counter.LoadOrStore(tag, counter.NewTrafficCounter())
+	return c.(*counter.TrafficCounter)
+}
+
+func (d *DefaultDispatcher) trafficStorage(tag, email string) *counter.TrafficStorage {
+	return d.TrafficCounter(tag).GetCounter(email)
+}
+
 // Start implements common.Runnable.
 func (*DefaultDispatcher) Start() error {
 	return nil
@@ -191,7 +206,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			common.Interrupt(inboundLink.Reader)
 			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		writer, active := d.trackLink(user, uplinkWriter, outboundLink.Reader)
+		writer, active := d.trackLink(user, uplinkWriter, outboundLink.Reader, inboundLink.Reader)
 		if !active {
 			common.Close(outboundLink.Writer)
 			common.Close(inboundLink.Writer)
@@ -205,15 +220,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			inboundLink.Writer = rate.NewRateLimitWriter(inboundLink.Writer, w)
 			outboundLink.Writer = rate.NewRateLimitWriter(outboundLink.Writer, w)
 		}
-		var t *counter.TrafficCounter
-		if c, ok := d.Counter.Load(sessionInbound.Tag); !ok {
-			t = counter.NewTrafficCounter()
-			d.Counter.Store(sessionInbound.Tag, t)
-		} else {
-			t = c.(*counter.TrafficCounter)
-		}
-
-		ts := t.GetCounter(user.Email)
+		ts := d.trafficStorage(sessionInbound.Tag, user.Email)
 		upcounter := &counter.XrayTrafficCounter{V: &ts.UpCounter}
 		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
 		inboundLink.Writer = &dispatcher.SizeStatWriter{
@@ -378,15 +385,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			sessionInbound.CanSpliceCopy = 3
 			outbound.Writer = rate.NewRateLimitWriter(outbound.Writer, w)
 		}
-		var t *counter.TrafficCounter
-		if c, ok := d.Counter.Load(sessionInbound.Tag); !ok {
-			t = counter.NewTrafficCounter()
-			d.Counter.Store(sessionInbound.Tag, t)
-		} else {
-			t = c.(*counter.TrafficCounter)
-		}
-
-		ts := t.GetCounter(user.Email)
+		ts := d.trafficStorage(sessionInbound.Tag, user.Email)
 		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
 		outbound.Reader = &CounterReader{
 			Reader:  &buf.TimeoutWrapperReader{Reader: outbound.Reader},

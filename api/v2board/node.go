@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"path/filepath"
-	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -118,6 +117,11 @@ type EncSettings struct {
 	PrivateKey    string `json:"private_key"`
 }
 
+const (
+	defaultInterval = 60 * time.Second
+	minInterval     = 5 * time.Second
+)
+
 func (c *Client) GetNodeInfo(ctx context.Context) (node *NodeInfo, err error) {
 	const path = "/api/v2/server/config"
 	r, err := c.client.
@@ -127,31 +131,21 @@ func (c *Client) GetNodeInfo(ctx context.Context) (node *NodeInfo, err error) {
 		ForceContentType("application/json").
 		Get(path)
 	if err != nil {
-		return nil, err
+		return nil, c.redact(err)
 	}
 	if r == nil {
 		return nil, fmt.Errorf("received nil response")
 	}
-
 	if r.StatusCode() == 304 {
 		return nil, nil
+	}
+	if err := c.checkStatus(path, r); err != nil {
+		return nil, err
 	}
 	hash := sha256.Sum256(r.Body())
 	newBodyHash := hex.EncodeToString(hash[:])
 	if c.responseBodyHash == newBodyHash {
 		return nil, nil
-	}
-	c.responseBodyHash = newBodyHash
-	c.nodeEtag = r.Header().Get("ETag")
-
-	if r != nil {
-		defer func() {
-			if r.RawBody() != nil {
-				r.RawBody().Close()
-			}
-		}()
-	} else {
-		return nil, fmt.Errorf("received nil response")
 	}
 	node = &NodeInfo{
 		Id: c.NodeId,
@@ -171,6 +165,9 @@ func (c *Client) GetNodeInfo(ctx context.Context) (node *NodeInfo, err error) {
 		node.Security = 0
 	default:
 		return nil, fmt.Errorf("unsupport protocol: %s", cm.Protocol)
+	}
+	if cm.ServerPort <= 0 || cm.ServerPort > 65535 {
+		return nil, fmt.Errorf("invalid server port: %d", cm.ServerPort)
 	}
 	node.Tag = fmt.Sprintf("[%s]-%s:%d", c.APIHost, node.Type, node.Id)
 	cf := cm.TlsSettings.CertFile
@@ -196,7 +193,7 @@ func (c *Client) GetNodeInfo(ctx context.Context) (node *NodeInfo, err error) {
 		for _, env := range envs {
 			kv := strings.SplitN(env, "=", 2)
 			if len(kv) == 2 {
-				cm.CertInfo.DNSEnv[kv[0]] = kv[1]
+				cm.CertInfo.DNSEnv[strings.TrimSpace(kv[0])] = strings.TrimSpace(kv[1])
 			}
 		}
 	}
@@ -205,26 +202,58 @@ func (c *Client) GetNodeInfo(ctx context.Context) (node *NodeInfo, err error) {
 		cm.CertInfo.TlsKey = cm.TlsSettings.TlsKey
 	}
 	// set interval
+	if cm.BaseConfig == nil {
+		cm.BaseConfig = &BaseConfig{}
+	}
 	node.PushInterval = intervalToTime(cm.BaseConfig.PushInterval)
 	node.PullInterval = intervalToTime(cm.BaseConfig.PullInterval)
 
 	node.Common = cm
-
+	// Remember the response only once it has been accepted, so a body that
+	// failed to parse is retried instead of being treated as "unchanged".
+	c.responseBodyHash = newBodyHash
+	c.nodeEtag = r.Header().Get("ETag")
 	return node, nil
 }
 
+// intervalToTime converts the panel's push/pull interval (seconds, as a number
+// or a string) to a duration. Missing or invalid values fall back to 60s, and
+// very small values are clamped so a misconfigured panel cannot make every
+// node poll it in a tight loop.
 func intervalToTime(i interface{}) time.Duration {
-	switch reflect.TypeOf(i).Kind() {
-	case reflect.Int:
-		return time.Duration(i.(int)) * time.Second
-	case reflect.String:
-		i, _ := strconv.Atoi(i.(string))
-		return time.Duration(i) * time.Second
-	case reflect.Float64:
-		return time.Duration(i.(float64)) * time.Second
+	var secs float64
+	switch v := i.(type) {
+	case nil:
+		return defaultInterval
+	case int:
+		secs = float64(v)
+	case int64:
+		secs = float64(v)
+	case float64:
+		secs = v
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil {
+			return defaultInterval
+		}
+		secs = f
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		if err != nil {
+			return defaultInterval
+		}
+		secs = f
 	default:
-		return time.Duration(reflect.ValueOf(i).Int()) * time.Second
+		return defaultInterval
 	}
+	if secs <= 0 {
+		return defaultInterval
+	}
+	d := time.Duration(secs * float64(time.Second))
+	if d < minInterval {
+		return minInterval
+	}
+	return d
 }
 
 func (t TlsSettings) EffectiveServerNames() []string {
