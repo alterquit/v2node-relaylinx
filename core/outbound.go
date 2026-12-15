@@ -1,8 +1,6 @@
 package core
 
 import (
-	"encoding/json"
-
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf"
 )
@@ -23,9 +21,11 @@ func buildDefaultOutbound() (*core.OutboundHandlerConfig, error) {
 	return outboundDetourConfig.Build()
 }
 
+// buildBlockOutbound builds the "block" outbound used by panel block rules.
+// Xray-core v26.11.9 has no Freedom "firewall" setting (that only exists on
+// the unreleased main branch), so the stable blackhole outbound is used.
 func buildBlockOutbound() (*core.OutboundHandlerConfig, error) {
-	settings := json.RawMessage(`{"firewall":[{"action":"block","delay":0,"logLevel":"none"}]}`)
-	return (&conf.OutboundDetourConfig{Tag: "block", Protocol: "freedom", Settings: &settings}).Build()
+	return (&conf.OutboundDetourConfig{Tag: "block", Protocol: "blackhole"}).Build()
 }
 
 // build dns outbound

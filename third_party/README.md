@@ -1,0 +1,56 @@
+# Bundled cores
+
+v2node builds against these two modules through `replace` directives in
+`go.mod`. They are plain source trees (no `.git`), exported from the branches
+below.
+
+## xray-core
+
+Base: **Xray-core v26.11.9** (tag `v26.11.9`, commit `676eaf66`), the latest
+stable release (marked "Latest" on GitHub; later tags on `main` are
+unreleased).
+
+Commits on top, in order:
+
+| Commit | What |
+|---|---|
+| `c6850df8` | Hysteria proxy: fix panic from uint8 fragment-count truncation (upstream #7591, cherry-picked) |
+| `b37b94b9` | XHTTP server: reject duplicated GET on an active session to avoid panic (upstream #7579) |
+| `e61b24bf` | XDNS finalmask: validate fragmented upload length at server side (upstream #7507) |
+| `79de753c` | ActivityTimer: drop stale activity in SetTimeout() (upstream #7519) |
+| `a3365884` | Update klauspost/compress to v1.20.4 for CVE-2026-116591 (upstream #7431) |
+| `d3a127fe` | v2node protocol additions ported from `wyx2685/xray-core@8b958a12`: AnyTLS and TUIC (proxy + transport), Shadowsocks multi-user lookup cache, sharded replay filter, quieter logs |
+| `4fc7844a` | TLS config: publish hot-reloaded certificates atomically (fixes a data race between the certificate reload ticker and TLS handshakes) |
+
+Deliberately **not** carried over from `wyx2685/xray-core`:
+
+- The 63 unreleased upstream `main` commits the fork had merged (breaking
+  config changes such as the removal of the nested `vnext`/`servers`
+  outbound format, app/reverse and the blackhole outbound). Only the
+  server-side crash and security fixes listed above were backported.
+- The trojan "first buffer from pool" change: it releases a pooled buffer
+  with `defer` after handing its ownership to a `BufferedReader`, so the same
+  memory can be reused by another connection while still queued.
+- Upstream #7545 (per-account cancellation context). v2node closes a removed
+  user's connections itself (`core/app/dispatcher/linkmanager.go`).
+
+The full branch history is in `xray-core-v2node-stable.bundle` (delivered
+alongside this tree). To publish it and depend on it by version instead of by
+path:
+
+```bash
+git clone xray-core-v2node-stable.bundle xray-core && cd xray-core
+git remote add origin git@github.com:<you>/xray-core.git
+git push origin v2node-stable
+# then, in v2node:
+go mod edit -replace github.com/xtls/xray-core=github.com/<you>/xray-core@v2node-stable
+go mod tidy
+```
+
+## reality
+
+Base: `XTLS/REALITY@4bb46b2` (the version Xray-core v26.11.9 pins), which
+includes two upstream fixes the `wyx2685/REALITY` fork lacked (bounded probe
+handshakes, empty-SNI record detection), plus the fork's single compatibility
+patch: allow standalone X25519 key shares (clients that do not send an
+X25519MLKEM768 share, e.g. some mihomo versions).

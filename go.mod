@@ -1,6 +1,6 @@
 module github.com/wyx2685/v2node
 
-go 1.27.3
+go 1.27.5
 
 godebug multipathtcp=0
 
@@ -13,7 +13,7 @@ require (
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/viper v1.21.0
 	github.com/vmihailenco/msgpack/v5 v5.4.1
-	github.com/xtls/xray-core v1.261031.0
+	github.com/xtls/xray-core v1.261109.0
 	golang.org/x/sys v0.50.0
 	google.golang.org/protobuf v1.36.12
 )
@@ -48,7 +48,7 @@ require (
 	github.com/alibabacloud-go/tea v1.4.0 // indirect
 	github.com/alibabacloud-go/tea-utils/v2 v2.0.9 // indirect
 	github.com/aliyun/credentials-go v1.4.7 // indirect
-	github.com/apernet/quic-go v0.65.1-0.20261109005002-2895f039137a // indirect
+	github.com/apernet/quic-go v0.61.1-0.20260806010916-184d081eef3e // indirect
 	github.com/aws/aws-sdk-go-v2 v1.41.6 // indirect
 	github.com/aws/aws-sdk-go-v2/config v1.32.16 // indirect
 	github.com/aws/aws-sdk-go-v2/credentials v1.19.15 // indirect
@@ -256,7 +256,10 @@ require (
 	lukechampine.com/blake3 v1.5.3 // indirect
 )
 
+// Xray-core v26.11.9 (latest stable) plus the v2node protocol additions
+// (AnyTLS, TUIC, Shadowsocks multi-user optimizations) and backported
+// security fixes. See third_party/README.md for provenance.
 replace (
-	github.com/xtls/reality => github.com/wyx2685/REALITY v0.0.0-20261102081311-25ea3c0fa255
-	github.com/xtls/xray-core v1.261031.0 => github.com/wyx2685/xray-core v0.0.0-20261210053515-8b958a12d3cb
+	github.com/xtls/reality => ./third_party/reality
+	github.com/xtls/xray-core => ./third_party/xray-core
 )
