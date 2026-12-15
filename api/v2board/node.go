@@ -216,6 +216,15 @@ func (c *Client) GetNodeInfo(ctx context.Context) (node *NodeInfo, err error) {
 	return node, nil
 }
 
+// ForgetNodeInfo makes the next GetNodeInfo report the current config as new.
+// Used after asking for a reload, so a reload that fails (and keeps the old
+// node running) is retried on the next poll instead of being skipped because
+// the config looks unchanged.
+func (c *Client) ForgetNodeInfo() {
+	c.responseBodyHash = ""
+	c.nodeEtag = ""
+}
+
 // intervalToTime converts the panel's push/pull interval (seconds, as a number
 // or a string) to a duration. Missing or invalid values fall back to 60s, and
 // very small values are clamped so a misconfigured panel cannot make every

@@ -87,6 +87,7 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 		} else {
 			log.WithField("tag", c.tag).Error("Node info changed but no reload channel is set")
 		}
+		c.apiClient.ForgetNodeInfo()
 		// The whole node is about to be rebuilt; syncing users now is wasted work.
 		return nil
 	}
