@@ -34,18 +34,22 @@ Deliberately **not** carried over from `wyx2685/xray-core`:
 - Upstream #7545 (per-account cancellation context). v2node closes a removed
   user's connections itself (`core/app/dispatcher/linkmanager.go`).
 
-The full branch history is in `xray-core-v2node-stable.bundle` (delivered
-alongside this tree). To publish it and depend on it by version instead of by
-path:
+The branch history ships as `xray-core-v2node-stable.bundle` (commits on top
+of the `v26.11.9` tag). To publish it and depend on it by version instead of
+by path:
 
 ```bash
-git clone xray-core-v2node-stable.bundle xray-core && cd xray-core
-git remote add origin git@github.com:<you>/xray-core.git
-git push origin v2node-stable
+git clone https://github.com/XTLS/Xray-core.git xray-core && cd xray-core
+git fetch /path/to/xray-core-v2node-stable.bundle v2node-stable:v2node-stable
+git remote add mine git@github.com:<you>/xray-core.git
+git push mine v2node-stable
 # then, in v2node:
 go mod edit -replace github.com/xtls/xray-core=github.com/<you>/xray-core@v2node-stable
 go mod tidy
 ```
+
+The same works for `reality-v2node-stable.bundle` against
+`https://github.com/XTLS/REALITY.git`.
 
 ## reality
 
