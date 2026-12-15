@@ -7,6 +7,9 @@ plain='\033[0m'
 
 cur_dir=$(pwd)
 
+# GitHub repository that hosts the releases and scripts (override with V2NODE_REPO=owner/name)
+REPO="${V2NODE_REPO:-alterquit/v2node-relaylinx}"
+
 # check root
 [[ $EUID -ne 0 ]] && echo -e "${red}错误：${plain} 必须使用root用户运行此脚本！\n" && exit 1
 
@@ -300,20 +303,20 @@ install_v2node() {
     cd /usr/local/v2node/
 
     if  [[ -z "$version_param" ]] ; then
-        last_version=$(curl -Ls "https://api.github.com/repos/wyx2685/v2node/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
+        last_version=$(curl -Ls "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
         if [[ ! -n "$last_version" ]]; then
             echo -e "${red}检测 v2node 版本失败，可能是超出 Github API 限制，请稍后再试，或手动指定 v2node 版本安装${plain}"
             exit 1
         fi
         echo -e "${green}检测到最新版本：${last_version}，开始安装...${plain}"
-        url="https://github.com/wyx2685/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
+        url="https://github.com/${REPO}/releases/download/${last_version}/v2node-linux-${arch}.zip"
         if ! download_and_verify "$url" /usr/local/v2node/v2node-linux.zip; then
             echo -e "${red}下载 v2node 失败，请确保你的服务器能够下载 Github 的文件${plain}"
             exit 1
         fi
     else
         last_version="v${version_param#v}"
-        url="https://github.com/wyx2685/v2node/releases/download/${last_version}/v2node-linux-${arch}.zip"
+        url="https://github.com/${REPO}/releases/download/${last_version}/v2node-linux-${arch}.zip"
         if ! download_and_verify "$url" /usr/local/v2node/v2node-linux.zip; then
             echo -e "${red}下载 v2node $1 失败，请确保此版本存在${plain}"
             exit 1
@@ -417,7 +420,7 @@ EOF
     fi
 
 
-    if curl -fLs -o /usr/bin/v2node.new https://raw.githubusercontent.com/wyx2685/v2node/main/script/v2node.sh; then
+    if curl -fLs -o /usr/bin/v2node.new https://raw.githubusercontent.com/${REPO}/main/script/v2node.sh; then
         mv -f /usr/bin/v2node.new /usr/bin/v2node
         chmod +x /usr/bin/v2node
     else

@@ -7,6 +7,9 @@ plain='\033[0m'
 
 cur_dir=$(pwd)
 
+# GitHub repository that hosts the releases and scripts (override with V2NODE_REPO=owner/name)
+REPO="${V2NODE_REPO:-alterquit/v2node-relaylinx}"
+
 # check root
 [[ $EUID -ne 0 ]] && echo -e "${red}错误：${plain} 必须使用root用户运行此脚本！\n" && exit 1
 
@@ -107,7 +110,7 @@ before_show_menu() {
 }
 
 install() {
-    bash <(curl -Ls https://raw.githubusercontent.com/wyx2685/v2node/main/script/install.sh)
+    bash <(curl -fLs https://raw.githubusercontent.com/${REPO}/main/script/install.sh)
     if [[ $? == 0 ]]; then
         if [[ $# == 0 ]]; then
             start
@@ -123,7 +126,7 @@ update() {
     else
         version=$2
     fi
-    bash <(curl -Ls https://raw.githubusercontent.com/wyx2685/v2node/main/script/install.sh) $version
+    bash <(curl -fLs https://raw.githubusercontent.com/${REPO}/main/script/install.sh) $version
     if [[ $? == 0 ]]; then
         echo -e "${green}更新完成，已自动重启 v2node，请使用 v2node log 查看运行日志${plain}"
         exit
@@ -307,7 +310,7 @@ show_log() {
 }
 
 update_shell() {
-    wget -O /usr/bin/v2node -N https://raw.githubusercontent.com/wyx2685/v2node/main/script/v2node.sh
+    wget -O /usr/bin/v2node -N https://raw.githubusercontent.com/${REPO}/main/script/v2node.sh
     if [[ $? != 0 ]]; then
         echo ""
         echo -e "${red}下载脚本失败，请检查本机能否连接 Github${plain}"
@@ -513,7 +516,7 @@ show_usage() {
 show_menu() {
     echo -e "
   ${green}v2node 后端管理脚本，${plain}${red}不适用于docker${plain}
---- https://github.com/wyx2685/v2node ---
+--- https://github.com/${REPO} ---
   ${green}0.${plain} 修改配置
 ————————————————
   ${green}1.${plain} 安装 v2node

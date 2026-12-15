@@ -1,12 +1,16 @@
 name: Publish Docker image
 
+# Runs for every pushed v* tag; "Build and Release" also starts it for
+# versions released from the Actions page.
 on:
   workflow_dispatch:
-  release:
-    types: [published]
-  pull_request:
-    branches:
-      - 'master'
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  packages: write
 
 env:
   REGISTRY: ghcr.io
