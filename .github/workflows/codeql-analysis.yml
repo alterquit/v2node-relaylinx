@@ -27,6 +27,7 @@ jobs:
     permissions:
       security-events: write
       contents: read
+      actions: read
     env:
       GOEXPERIMENT: jsonv2
 
