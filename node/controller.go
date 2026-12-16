@@ -15,7 +15,8 @@ import (
 
 type Controller struct {
 	server                  *core.V2Core
-	apiClient               *panel.Client
+	counters                trafficCounters
+	apiClient               panel.API
 	tag                     string
 	limiter                 *limiter.Limiter
 	userList                []panel.UserInfo
@@ -27,8 +28,14 @@ type Controller struct {
 	renewCertPeriodic       *task.Task
 }
 
+// trafficCounters is the part of the core that holds the traffic counters.
+type trafficCounters interface {
+	GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserTraffic, error)
+	RestoreUserTraffic(tag string, traffic []panel.UserTraffic)
+}
+
 // NewController return a Node controller with default parameters.
-func NewController(api *panel.Client, conf *conf.NodeConfig, info *panel.NodeInfo) *Controller {
+func NewController(api panel.API, conf *conf.NodeConfig, info *panel.NodeInfo) *Controller {
 	controller := &Controller{
 		apiClient: api,
 		info:      info,
@@ -41,6 +48,7 @@ func NewController(api *panel.Client, conf *conf.NodeConfig, info *panel.NodeInf
 func (c *Controller) Start(x *core.V2Core) error {
 	// Init Core
 	c.server = x
+	c.counters = x
 	var err error
 	// First fetch Node Info
 	node := c.info
@@ -101,6 +109,14 @@ func (c *Controller) Start(x *core.V2Core) error {
 	log.WithField("tag", c.tag).Infof("Added %d new users", added)
 	c.info = node
 	c.startTasks(node)
+	// Resend v3 traffic batches left on disk by the last run (or by a final
+	// report that could not reach the panel) now, not one push interval
+	// later. Nothing is sent on the v1/v2 API.
+	go func(api panel.API) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		api.RetryPendingTraffic(ctx)
+	}(c.apiClient)
 	return nil
 }
 

@@ -16,14 +16,22 @@ func (c *Controller) reportThresholds() (reportmin, devicemin int) {
 	return
 }
 
-// pushUserTraffic drains the counters and reports them. On failure the batch
-// is kept for the next report when the panel certainly did not apply it (an
-// error status or no connection); after an ambiguous failure, such as a
-// timeout once the request was sent, it is dropped so the panel never counts
-// the same traffic twice.
+// pushUserTraffic drains the counters and reports them.
+//
+// v1/v2 node API: on failure the batch is kept for the next report when the
+// panel certainly did not apply it (an error status or no connection); after
+// an ambiguous failure, such as a timeout once the request was sent, it is
+// dropped so the panel never counts the same traffic twice.
+//
+// v3 node API: the batch is written to disk before it is sent and resent with
+// the same batch id until the panel confirms it, so an ambiguous failure
+// loses nothing either. Only traffic that could not be written to disk goes
+// back into the counters.
 func (c *Controller) pushUserTraffic(ctx context.Context, reportmin int) ([]panel.UserTraffic, error) {
-	userTraffic, _ := c.server.GetUserTrafficSlice(c.tag, reportmin)
+	userTraffic, _ := c.counters.GetUserTrafficSlice(c.tag, reportmin)
 	if len(userTraffic) == 0 {
+		// Nothing new, but v3 batches may still be waiting on disk.
+		c.apiClient.RetryPendingTraffic(ctx)
 		return nil, nil
 	}
 	err := c.apiClient.ReportUserTraffic(ctx, userTraffic)
@@ -31,10 +39,10 @@ func (c *Controller) pushUserTraffic(ctx context.Context, reportmin int) ([]pane
 		log.WithField("tag", c.tag).Infof("Report %d users traffic", len(userTraffic))
 		return userTraffic, nil
 	}
-	if panel.RequestNotDelivered(err) {
-		c.server.RestoreUserTraffic(c.tag, userTraffic)
+	if keep := panel.Undelivered(err, userTraffic); len(keep) > 0 {
+		c.counters.RestoreUserTraffic(c.tag, keep)
 		log.WithFields(log.Fields{"tag": c.tag, "err": err}).
-			Warnf("Report user traffic failed, keeping %d users' traffic for the next report", len(userTraffic))
+			Warnf("Report user traffic failed, keeping %d users' traffic for the next report", len(keep))
 	} else {
 		log.WithFields(log.Fields{"tag": c.tag, "err": err}).
 			Errorf("Report user traffic failed after sending; not resending %d users' traffic to avoid double counting", len(userTraffic))
