@@ -1,0 +1,38 @@
+# CLAUDE.md: v2node-relaylinx
+
+Context for AI assistants working on this repository. Read `REWORK.md` first.
+
+## What this is
+
+The Relaylinx node backend: wyx2685/v2node reworked onto stable Xray-core
+v26.11.9 (with backported fixes), Go 1.27.5, Docker image
+`ghcr.io/alterquit/v2node`. It talks to a wyx2685/v2board panel over the v1/v2
+node API, and to the Relaylinx overlay's v3 node API when `/api/v3/meta` lists
+`node-v3` (`ApiVersion`: auto, v1 or v3).
+
+## Rules
+
+- Never lose or double count traffic: on v1/v2 a batch is resent only when the
+  panel certainly did not apply it; on v3 every batch has an id and stays in the
+  disk spool until the panel answers 2xx. Never add automatic retries of POSTs.
+- Keep the node token out of URLs and logs on v3, and out of error logs on v1/v2.
+- The panel API is not ours to change: v1/v2 behaviour must stay compatible with
+  an unmodified panel.
+
+## Checks
+
+```
+go vet ./... && go test -race ./...
+```
+
+## Platform documentation (keep it current)
+
+The documentation for the whole platform (panel overlay, portal, apps, nodes)
+is the Claude Doc "Relaylinx Next documentation":
+https://claude.ai/artifact/EhstiL35Y2ykgZfurV7XxM
+
+Every time a feature or fix is merged or released, update it in the same piece
+of work: add a row at the top of Release notes (date, part, one line, where),
+update every section the change touches (Overview state, Node backend,
+Configuration reference, Known limits), and move the date at the top. The same
+rule is in relaylinx-panel and relaylinx-desktop.
