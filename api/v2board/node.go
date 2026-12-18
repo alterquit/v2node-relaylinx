@@ -122,11 +122,22 @@ const (
 	minInterval     = 5 * time.Second
 )
 
-func (c *Client) GetNodeInfo(ctx context.Context) (node *NodeInfo, err error) {
-	const path = "/api/v2/server/config"
-	r, err := c.client.
-		R().
-		SetContext(ctx).
+// GetNodeInfo returns the node's config, or nil, nil when it has not changed.
+func (c *Client) GetNodeInfo(ctx context.Context) (*NodeInfo, error) {
+	v3 := c.useV3(ctx)
+	node, err := c.getNodeInfo(ctx, v3)
+	if v3 && c.v3Gone(ctx, err) {
+		return c.getNodeInfo(ctx, false)
+	}
+	return node, err
+}
+
+func (c *Client) getNodeInfo(ctx context.Context, v3 bool) (node *NodeInfo, err error) {
+	path := "/api/v2/server/config"
+	if v3 {
+		path = pathV3Config
+	}
+	r, err := c.request(ctx, v3).
 		SetHeader("If-None-Match", c.nodeEtag).
 		ForceContentType("application/json").
 		Get(path)

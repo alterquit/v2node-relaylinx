@@ -18,6 +18,53 @@ wget -N https://raw.githubusercontent.com/alterquit/v2node-relaylinx/main/script
 wget -N https://raw.githubusercontent.com/alterquit/v2node-relaylinx/main/script/install.sh && bash install.sh --api-host https://面板地址 --node-id 1 --api-key 节点通讯密钥
 ```
 
+## 节点 API v3（Relaylinx 面板）
+
+面板装有 Relaylinx 扩展（`relaylinx-panel`）时，v2node 会自动改用 v3 节点 API：
+
+- 节点密钥放在 `Authorization: Bearer` 请求头里，不再出现在 URL 中（v1/v2 用 `?token=`，会进访问日志）。
+- 流量按批次上报，每批带随机 `batch_id`，**先写入本地磁盘再发送**，面板确认后才删除。超时、连接中断、5xx 等无法确定面板是否收到的情况，用同一个 `batch_id` 重发，面板只计一次。v1/v2 遇到这种情况只能丢弃这批流量（避免重复计费）。
+- 未被接受的批次在磁盘上最多保留 7 天，之后移入 `dead-letter/` 并以错误级别记录日志（`TRAFFIC NOT COUNTED`），不会被静默丢弃。
+- 在线 IP 上报改为 `POST /api/v3/node/alive`。
+
+配置项（均可省略）：
+
+```json
+{
+    "SpoolDir": "/etc/v2node/spool",
+    "SpoolMaxMB": 256,
+    "Nodes": [
+        {
+            "ApiHost": "https://面板地址",
+            "NodeID": 1,
+            "ApiKey": "节点通讯密钥",
+            "ApiVersion": "auto"
+        }
+    ]
+}
+```
+
+| 配置 | 默认值 | 说明 |
+|---|---|---|
+| `ApiVersion`（每个节点） | `auto` | `auto`：读取面板的 `/api/v3/meta`，`features` 含 `node-v3` 时用 v3，否则用 v1/v2；每小时复查一次，v3 接口返回 404 时立即复查，面板不再提供 v3 时自动退回 v1/v2。`v1`：始终用 v1/v2 接口（与以前完全一样，不读取 meta）。`v3`：始终用 v3。 |
+| `SpoolDir` | 配置文件同目录下的 `spool` | 流量批次目录，相对路径以配置文件所在目录为准。每个节点一个子目录：`<SpoolDir>/<面板域名>-<NodeID>/pending/`（待发送）和 `dead-letter/`（已放弃，附 `.reason` 说明）。只在第一次使用 v3 时创建。 |
+| `SpoolMaxMB` | `256` | 每个节点 `pending/` 的大小上限，超出时最旧的批次移入 `dead-letter/`。 |
+
+注意：
+
+- 退回 v1/v2 期间，已写入磁盘的 v3 批次不会通过 v1/v2 发送（批次号在 v1 中没有意义），会保留在磁盘上并每小时提示一次，面板重新提供 v3 后再发送。
+- `dead-letter/` 不会被自动清理，里面的流量面板没有计入，需要人工处理。
+- 修改了 `ApiHost` 或 `NodeID` 后，旧目录里的批次不会再被发送，启动时会提示；如果是同一个面板节点，把旧目录 `pending/` 里的文件移到新目录的 `pending/` 下即可（超过 7 天的不要再发）。
+
+如何确认在用 v3：
+
+1. 启动日志出现 `Panel offers the v3 node API (node-v3 in /api/v3/meta); using it`（或 `ApiVersion: v3` 时的 `Using the v3 node API`）。
+2. 面板访问日志里节点请求的路径是 `/api/v3/node/...`，且 URL 中没有 `token=`。
+3. `ls /etc/v2node/spool/*/pending/` 平时为空；面板不可用时会有文件，恢复后自动清空。面板端可用 `php artisan relaylinx:node-push --status` 和 `/api/v3/health` 查看批次状态。
+4. 面板仓库的契约测试可以对测试环境做同样的检查：`npx tsx src/cli.ts node-v3 --base https://staging.example.com --node-token "$TOKEN" --node-id 12 --node-type v2node`。
+
+详细设计见 `REWORK.md` 第 7 节。
+
 ## 发布新版本
 
 在 GitHub 的 Actions → Build and Release → Run workflow 中填写版本号（例如 `v0.5.1`）即可，或者推送一个 `v*` 标签：
@@ -41,6 +88,7 @@ GOEXPERIMENT=jsonv2 go build -v -o build_assets/v2node -trimpath -ldflags "-X 'g
 ``` bash
 GOEXPERIMENT=jsonv2 go test -race ./...
 # 端到端测试（需要 v2node 与 xray 可执行文件、python3、curl）
+# 包括一个提供 v3 节点 API 的模拟面板：重发同一批次、重启后补发等
 test/e2e/run.sh ./build_assets/v2node /path/to/xray
 ```
 

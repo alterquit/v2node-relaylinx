@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"sort"
 	"strings"
 
 	"encoding/json/jsontext"
@@ -39,9 +41,20 @@ type AliveMap struct {
 // (HTTP 304). A changed list is always non-nil, even when it is empty, so the
 // caller can tell "no change" apart from "the panel removed every user".
 func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
-	const path = "/api/v1/server/UniProxy/user"
-	r, err := c.client.R().
-		SetContext(ctx).
+	v3 := c.useV3(ctx)
+	users, err := c.getUserList(ctx, v3)
+	if v3 && c.v3Gone(ctx, err) {
+		return c.getUserList(ctx, false)
+	}
+	return users, err
+}
+
+func (c *Client) getUserList(ctx context.Context, v3 bool) ([]UserInfo, error) {
+	path := "/api/v1/server/UniProxy/user"
+	if v3 {
+		path = pathV3Users
+	}
+	r, err := c.request(ctx, v3).
 		SetHeader("If-None-Match", c.userEtag).
 		SetHeader("X-Response-Format", "msgpack").
 		SetDoNotParseResponse(true).
@@ -58,6 +71,12 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 		return nil, nil
 	}
 	if code := r.StatusCode(); code < 200 || code >= 300 {
+		if v3 {
+			// The v3 error body tells a deleted node (node_not_found) from
+			// a missing route.
+			raw, _ := io.ReadAll(io.LimitReader(r.RawResponse.Body, 4096))
+			return nil, c.statusError(path, code, raw)
+		}
 		return nil, &StatusError{Path: path, Code: code}
 	}
 	userlist := &UserListBody{}
@@ -107,30 +126,46 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 // than cancellation fail open (empty map) so a panel hiccup never blocks
 // users through the device limit.
 func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
-	const path = "/api/v1/server/UniProxy/alivelist"
+	v3 := c.useV3(ctx)
+	alive, failed, err := c.getUserAlive(ctx, v3)
+	if v3 && failed != nil && c.v3Gone(ctx, failed) {
+		alive, _, err = c.getUserAlive(ctx, false)
+	}
+	return alive, err
+}
+
+// getUserAlive returns the alive map; failed is the panel's error status when
+// it answered with one (the map is then empty: fail open).
+func (c *Client) getUserAlive(ctx context.Context, v3 bool) (map[int]int, *StatusError, error) {
+	path := "/api/v1/server/UniProxy/alivelist"
+	if v3 {
+		path = pathV3AliveList
+	}
 	alive := &AliveMap{}
-	r, err := c.client.R().
-		SetContext(ctx).
+	r, err := c.request(ctx, v3).
 		ForceContentType("application/json").
 		Get(path)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
+			return nil, nil, err
 		}
-		return make(map[int]int), nil
+		return make(map[int]int), nil, nil
 	}
-	if r == nil || r.StatusCode() >= 300 {
-		return make(map[int]int), nil
+	if r == nil {
+		return make(map[int]int), nil, nil
+	}
+	if r.StatusCode() >= 300 {
+		return make(map[int]int), c.statusError(path, r.StatusCode(), r.Body()), nil
 	}
 	if err := json.Unmarshal(r.Body(), alive); err != nil {
 		logrus.WithError(err).Warn("unmarshal user alive list error")
-		return make(map[int]int), nil
+		return make(map[int]int), nil, nil
 	}
 	if alive.Alive == nil {
 		alive.Alive = make(map[int]int)
 	}
 	c.AliveMap = alive
-	return alive.Alive, nil
+	return alive.Alive, nil, nil
 }
 
 type UserTraffic struct {
@@ -139,25 +174,24 @@ type UserTraffic struct {
 	Download int64
 }
 
-// ReportUserTraffic reports the user traffic
-func (c *Client) ReportUserTraffic(ctx context.Context, userTraffic []UserTraffic) error {
-	data := make(map[int][]int64, len(userTraffic))
-	for i := range userTraffic {
-		data[userTraffic[i].UID] = []int64{userTraffic[i].Upload, userTraffic[i].Download}
+// ReportNodeOnlineUsers reports the IPs each user is online from
+// ({uid: [ip, ...]}). The panel keeps only the latest report per node, so a
+// failed report is not kept: the next interval sends the current one.
+func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data *map[int][]string) error {
+	if data == nil {
+		return nil
 	}
-	const path = "/api/v1/server/UniProxy/push"
-	r, err := c.client.R().
-		SetContext(ctx).
-		SetBody(data).
-		ForceContentType("application/json").
-		Post(path)
-	if err != nil {
-		return c.redact(err)
+	if c.useV3(ctx) {
+		err := c.reportOnlineV3(ctx, *data)
+		if c.v3Gone(ctx, err) {
+			return c.reportOnlineV1(ctx, data)
+		}
+		return err
 	}
-	return c.checkStatus(path, r)
+	return c.reportOnlineV1(ctx, data)
 }
 
-func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data *map[int][]string) error {
+func (c *Client) reportOnlineV1(ctx context.Context, data *map[int][]string) error {
 	const path = "/api/v1/server/UniProxy/alive"
 	r, err := c.client.R().
 		SetContext(ctx).
@@ -168,4 +202,30 @@ func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data *map[int][]stri
 		return c.redact(err)
 	}
 	return c.checkStatus(path, r)
+}
+
+type onlineEntry struct {
+	UserID int      `json:"user_id"`
+	IPs    []string `json:"ips"`
+}
+
+type onlineReport struct {
+	Online []onlineEntry `json:"online"`
+}
+
+// reportOnlineV3 sends POST /api/v3/node/alive {"online": [{"user_id", "ips"}]}.
+func (c *Client) reportOnlineV3(ctx context.Context, data map[int][]string) error {
+	body := onlineReport{Online: make([]onlineEntry, 0, len(data))}
+	for uid, ips := range data {
+		body.Online = append(body.Online, onlineEntry{UserID: uid, IPs: ips})
+	}
+	sort.Slice(body.Online, func(i, j int) bool { return body.Online[i].UserID < body.Online[j].UserID })
+	r, err := c.v3req(ctx).
+		SetBody(body).
+		ForceContentType("application/json").
+		Post(pathV3Alive)
+	if err != nil {
+		return c.redact(err)
+	}
+	return c.checkStatus(pathV3Alive, r)
 }

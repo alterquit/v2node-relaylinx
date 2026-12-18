@@ -1,0 +1,551 @@
+package panel
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"math/rand/v2"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sirupsen/logrus"
+	"github.com/wyx2685/v2node/common/spool"
+	"github.com/wyx2685/v2node/conf"
+)
+
+const (
+	// maxBatchEntries is the panel's default entry limit per batch
+	// (RELAYLINX_NODE_MAX_BATCH). Bigger reports are cut into several
+	// batches; a panel set lower answers 413 and the batch is split.
+	maxBatchEntries = 10000
+
+	// Resend timing after an answer that leaves it unknown whether the panel
+	// recorded the batch: exponential from backoffBase, capped at backoffMax,
+	// at least what Retry-After asks (up to maxRetryAfter).
+	backoffBase   = 2 * time.Second
+	backoffMax    = 5 * time.Minute
+	maxRetryAfter = time.Hour
+	// setupRetry is the resend interval after 400, 401 or 404: the batch is
+	// fine but the node's setup is wrong.
+	setupRetry = 5 * time.Minute
+	// maxDrainTime bounds one round of resending, so a long backlog never
+	// makes the report task time out (three timeouts reload the core).
+	maxDrainTime = 30 * time.Second
+	// leftoverWarnEvery is how often waiting v3 batches are logged while the
+	// v1/v2 API is in use.
+	leftoverWarnEvery = time.Hour
+	maxAgeText        = "7 days"
+)
+
+// trafficState is the v3 traffic spool of this node and the resend backoff.
+type trafficState struct {
+	mu       sync.Mutex
+	dir      string
+	maxBytes int64
+	spool    *spool.Spool
+	failures int
+	nextTry  time.Time
+	lastWarn time.Time
+}
+
+// ReportUserTraffic hands traffic drained from the counters to the panel.
+//
+// v1/v2: one POST. When it fails, Undelivered gives the whole slice back only
+// if the panel certainly did not get it, so it is never counted twice.
+//
+// v3: the slice becomes one or more batches with random ids, which are
+// written to the spool and then sent, oldest batch first. It returns nil once
+// the traffic is on disk, whether or not the panel has confirmed it yet: a
+// batch that is not confirmed is resent later with the same batch id, which
+// the panel counts once.
+func (c *Client) ReportUserTraffic(ctx context.Context, userTraffic []UserTraffic) error {
+	if c.useV3(ctx) {
+		return c.reportTrafficV3(ctx, userTraffic)
+	}
+	return c.reportTrafficV1(ctx, userTraffic)
+}
+
+func (c *Client) reportTrafficV1(ctx context.Context, userTraffic []UserTraffic) error {
+	data := make(map[int][]int64, len(userTraffic))
+	for i := range userTraffic {
+		data[userTraffic[i].UID] = []int64{userTraffic[i].Upload, userTraffic[i].Download}
+	}
+	const path = "/api/v1/server/UniProxy/push"
+	r, err := c.client.R().
+		SetContext(ctx).
+		SetBody(data).
+		ForceContentType("application/json").
+		Post(path)
+	if err != nil {
+		return c.redact(err)
+	}
+	return c.checkStatus(path, r)
+}
+
+// SpoolError means v3 traffic could not be written to the spool. Unsaved is
+// the part that is not on disk and has to go back into the counters.
+type SpoolError struct {
+	Err     error
+	Unsaved []UserTraffic
+}
+
+func (e *SpoolError) Error() string { return "write traffic spool: " + e.Err.Error() }
+func (e *SpoolError) Unwrap() error { return e.Err }
+
+// Undelivered returns the part of traffic that a failed ReportUserTraffic did
+// not hand over, which the caller puts back into the counters for the next
+// report:
+//
+//   - v3: only what could not be written to the spool. A spooled batch is
+//     never put back; it is resent from disk with its own batch id.
+//   - v1/v2: everything when the panel certainly did not get it
+//     (RequestNotDelivered), nothing after an ambiguous failure, so the panel
+//     never counts the same traffic twice.
+func Undelivered(err error, traffic []UserTraffic) []UserTraffic {
+	var se *SpoolError
+	if errors.As(err, &se) {
+		return se.Unsaved
+	}
+	if RequestNotDelivered(err) {
+		return traffic
+	}
+	return nil
+}
+
+func (c *Client) reportTrafficV3(ctx context.Context, userTraffic []UserTraffic) error {
+	sp, err := c.openSpool(true)
+	if err != nil {
+		return &SpoolError{Err: err, Unsaved: userTraffic}
+	}
+	batches, err := c.cutBatches(userTraffic)
+	if err != nil {
+		return &SpoolError{Err: err, Unsaved: userTraffic}
+	}
+	for i := range batches {
+		if _, err := sp.Add(batches[i]); err != nil {
+			c.logger().WithError(err).Errorf("Could not write a traffic batch to %s; keeping the traffic in memory for the next report", sp.Dir())
+			return &SpoolError{Err: err, Unsaved: batchTraffic(batches[i:])}
+		}
+	}
+	c.drainSpool(ctx, sp)
+	return nil
+}
+
+// cutBatches turns a traffic slice into batches of at most maxBatchEntries
+// entries, each with a new random id.
+func (c *Client) cutBatches(traffic []UserTraffic) ([]spool.Batch, error) {
+	now := c.now().Unix()
+	var out []spool.Batch
+	for start := 0; start < len(traffic); start += maxBatchEntries {
+		end := min(start+maxBatchEntries, len(traffic))
+		id, err := spool.NewID()
+		if err != nil {
+			return nil, err
+		}
+		b := spool.Batch{ID: id, GeneratedAt: now, Panel: c.APIHost, NodeID: c.NodeId,
+			Traffic: make([]spool.Entry, 0, end-start)}
+		for _, t := range traffic[start:end] {
+			b.Traffic = append(b.Traffic, spool.Entry{UserID: t.UID, U: t.Upload, D: t.Download})
+		}
+		out = append(out, b)
+	}
+	return out, nil
+}
+
+func batchTraffic(batches []spool.Batch) []UserTraffic {
+	var out []UserTraffic
+	for _, b := range batches {
+		for _, e := range b.Traffic {
+			out = append(out, UserTraffic{UID: e.UserID, Upload: e.U, Download: e.D})
+		}
+	}
+	return out
+}
+
+// RetryPendingTraffic resends v3 batches that are still waiting on disk. On
+// the v1/v2 API it sends nothing (see checkLeftovers).
+func (c *Client) RetryPendingTraffic(ctx context.Context) {
+	if !c.useV3(ctx) {
+		c.checkLeftovers()
+		return
+	}
+	sp, err := c.openSpool(false)
+	if err != nil {
+		c.logger().WithError(err).Error("Open traffic spool failed")
+		return
+	}
+	if sp != nil {
+		c.drainSpool(ctx, sp)
+	}
+}
+
+// openSpool opens this node's spool. Without create it returns nil, nil when
+// there is none yet, so a node that never used v3 gets no new folders.
+func (c *Client) openSpool(create bool) (*spool.Spool, error) {
+	c.traffic.mu.Lock()
+	defer c.traffic.mu.Unlock()
+	if c.traffic.spool != nil {
+		return c.traffic.spool, nil
+	}
+	open := spool.OpenExisting
+	if create {
+		open = spool.Open
+	}
+	sp, err := open(c.traffic.dir)
+	if err != nil || sp == nil {
+		return nil, err
+	}
+	c.traffic.spool = sp
+	return sp, nil
+}
+
+// checkLeftovers runs while the v1/v2 API is in use. Batches cut for v3 are
+// never sent through v1/v2 (their batch ids mean nothing there, and v1 would
+// count a resend twice), so they wait for the panel to offer v3 again. They
+// are still set aside after spool.MaxAge, and logged once an hour.
+func (c *Client) checkLeftovers() {
+	sp, err := c.openSpool(false)
+	if err != nil {
+		c.logger().WithError(err).Warn("Open traffic spool failed")
+		return
+	}
+	if sp == nil || !sp.TryLockDrain() {
+		return
+	}
+	defer sp.UnlockDrain()
+	items, err := sp.List()
+	if err != nil {
+		c.logger().WithError(err).Warn("Read traffic spool failed")
+		return
+	}
+	items = c.setAside(sp, items)
+	if len(items) == 0 {
+		return
+	}
+	now := c.now()
+	c.traffic.mu.Lock()
+	due := c.traffic.lastWarn.IsZero() || now.Sub(c.traffic.lastWarn) >= leftoverWarnEvery
+	if due {
+		c.traffic.lastWarn = now
+	}
+	c.traffic.mu.Unlock()
+	if !due {
+		return
+	}
+	why := "the panel does not offer the v3 node API right now"
+	if c.version == conf.APIVersionV1 {
+		why = "ApiVersion is v1"
+	}
+	var size int64
+	for _, it := range items {
+		size += it.Size
+	}
+	c.logger().Warnf("%d traffic batches (%d KB, oldest cut %s) are waiting in %s for the v3 node API, but this node uses the v1/v2 API (%s). "+
+		"They are not sent through v1/v2; they stay on disk until the panel offers v3 again and move to the dead-letter folder after %s",
+		len(items), (size+1023)/1024, items[0].Created.Format(time.RFC3339), sp.Dir(), why, maxAgeText)
+}
+
+// drainSpool sends the waiting batches, oldest first, until one is not
+// confirmed, the backoff says wait, or the time budget is used up.
+func (c *Client) drainSpool(ctx context.Context, sp *spool.Spool) {
+	if !sp.TryLockDrain() {
+		return // another report is sending this node's batches right now
+	}
+	defer sp.UnlockDrain()
+	items, err := sp.List()
+	if err != nil {
+		c.logger().WithError(err).Error("Read traffic spool failed")
+		return
+	}
+	items = c.setAside(sp, items)
+	if len(items) == 0 {
+		return
+	}
+	if wait := c.retryAt(); c.now().Before(wait) {
+		c.logger().Debugf("%d traffic batches waiting; next attempt at %s", len(items), wait.Format(time.TimeOnly))
+		return
+	}
+	stop := time.Now().Add(drainBudget(ctx))
+	sent := 0
+	for len(items) > 0 && ctx.Err() == nil && time.Now().Before(stop) {
+		it := items[0]
+		items = items[1:]
+		b, err := sp.Load(it)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // handled meanwhile
+		}
+		if err != nil {
+			c.deadLetter(sp, it, nil, "unreadable batch file: "+err.Error())
+			continue
+		}
+		res := c.sendBatch(ctx, b)
+		switch res.outcome {
+		case outcomeDone:
+			if err := sp.Remove(it); err != nil {
+				c.logger().WithError(err).Errorf("Traffic batch %s was accepted but could not be removed from the spool; "+
+					"it will be resent and answered as a duplicate", it.ID)
+			}
+			c.sendSucceeded()
+			sent++
+			c.logger().Debugf("Traffic batch %s: HTTP %d %s", it.ID, res.status, res.code)
+		case outcomeReject:
+			c.deadLetter(sp, it, b, "the panel refused it for good ("+res.describe()+"); resending cannot help")
+		case outcomeSplit:
+			parts, ok := spool.Split(b)
+			if !ok {
+				c.deadLetter(sp, it, b, "the panel says it is too large ("+res.describe()+") and it cannot be split further")
+				continue
+			}
+			if err := sp.Replace(it, parts); err != nil {
+				c.logger().WithError(err).Errorf("Splitting traffic batch %s failed; it stays in the spool", it.ID)
+				return
+			}
+			c.logger().Infof("Panel says traffic batch %s (%d users) is too large; split it into %s and %s",
+				it.ID, len(b.Traffic), parts[0].ID, parts[1].ID)
+			if items, err = sp.List(); err != nil {
+				return
+			}
+		case outcomeGone:
+			if c.version == conf.APIVersionAuto {
+				c.recheckSoon()
+				c.holdOff(metaRetryInterval)
+				c.logger().Warnf("Panel answered 404 for the v3 traffic route; checking whether it still offers the v3 node API. "+
+					"%d traffic batches stay on disk", len(items)+1)
+				return
+			}
+			fallthrough
+		case outcomeSetup:
+			c.holdOff(setupRetry)
+			c.logger().Errorf("Panel refused traffic batch %s: %s. The node's setup is wrong (ApiKey, NodeID, or the node was deleted in the panel); "+
+				"%d traffic batches are kept on disk and retried every %s until it is fixed", it.ID, res.describe(), len(items)+1, setupRetry)
+			return
+		default: // outcomeRetry
+			wait := c.retryLater(res.retryAfter)
+			c.logger().Warnf("Traffic batch %s not confirmed (%s); kept on disk, resending it with the same batch id in %s (%d batches waiting)",
+				it.ID, res.describe(), wait.Round(time.Second), len(items)+1)
+			return
+		}
+	}
+	if sent > 0 && (sent > 1 || len(items) > 0) {
+		c.logger().Infof("Sent %d waiting traffic batches; %d still waiting", sent, len(items))
+	}
+}
+
+func drainBudget(ctx context.Context) time.Duration {
+	budget := maxDrainTime
+	if dl, ok := ctx.Deadline(); ok {
+		if half := time.Until(dl) / 2; half < budget {
+			budget = half
+		}
+	}
+	return budget
+}
+
+// setAside moves batches older than spool.MaxAge, then the oldest batches
+// beyond the size cap, to the dead-letter folder, and returns the rest.
+func (c *Client) setAside(sp *spool.Spool, items []spool.Item) []spool.Item {
+	expired, over, keep := spool.Overdue(items, c.now(), c.traffic.maxBytes)
+	for _, it := range expired {
+		c.deadLetter(sp, it, nil, "not accepted by the panel within "+maxAgeText+" of being cut; "+
+			"the panel forgets batch ids after 30 days, so it is not resent any more")
+	}
+	for _, it := range over {
+		c.deadLetter(sp, it, nil, fmt.Sprintf("the spool went over its size limit (SpoolMaxMB %d); the oldest batches are set aside first",
+			c.traffic.maxBytes>>20))
+	}
+	return keep
+}
+
+// deadLetter moves a batch to the dead-letter folder and logs it loudly: its
+// traffic is not counted by the panel until someone settles it by hand.
+func (c *Client) deadLetter(sp *spool.Spool, it spool.Item, b *spool.Batch, reason string) {
+	if b == nil {
+		b, _ = sp.Load(it) // only for the totals in the log
+	}
+	dst, err := sp.DeadLetter(it, reason)
+	if err != nil {
+		c.logger().WithError(err).Errorf("Could not move traffic batch %s to the dead-letter folder; it stays pending", it.ID)
+		return
+	}
+	if dst == "" {
+		return
+	}
+	l := c.logger().WithField("file", dst)
+	if b != nil {
+		users, up, down := b.Totals()
+		l = l.WithFields(logrus.Fields{"users": users, "upload": up, "download": down})
+	}
+	l.Errorf("TRAFFIC NOT COUNTED: batch %s (cut %s) moved to the dead-letter folder: %s. Review the file and settle it by hand",
+		it.ID, it.Created.Format(time.RFC3339), reason)
+}
+
+type outcome int
+
+const (
+	outcomeDone   outcome = iota // 2xx: the panel owns the batch
+	outcomeRetry                 // unknown whether it arrived: resend the same batch later
+	outcomeSetup                 // 400, 401, 404 node_not_found, anything unexpected: keep, retry slowly
+	outcomeGone                  // 404 without a v3 body: the panel has no v3 routes
+	outcomeSplit                 // 413: nothing recorded, split into new batches
+	outcomeReject                // 409, 422: can never be accepted, dead-letter
+)
+
+type sendResult struct {
+	outcome    outcome
+	status     int    // HTTP status, 0 without an answer
+	code       string // v3 error code, or data.status on success
+	message    string
+	retryAfter time.Duration
+	err        error
+}
+
+func (r sendResult) describe() string {
+	if r.err != nil {
+		return r.err.Error()
+	}
+	s := "HTTP " + strconv.Itoa(r.status)
+	if r.code != "" {
+		s += " " + r.code
+	}
+	if r.message != "" {
+		s += ": " + r.message
+	}
+	return s
+}
+
+type trafficBody struct {
+	BatchID     string        `json:"batch_id"`
+	GeneratedAt int64         `json:"generated_at,omitempty"`
+	Traffic     []spool.Entry `json:"traffic"`
+}
+
+// sendBatch sends one batch to POST /api/v3/node/traffic. A transport error
+// (timeout, reset connection) leaves it unknown whether the panel recorded
+// the batch, which is safe to resolve by resending the same batch.
+func (c *Client) sendBatch(ctx context.Context, b *spool.Batch) sendResult {
+	r, err := c.v3req(ctx).
+		SetBody(trafficBody{BatchID: b.ID, GeneratedAt: b.GeneratedAt, Traffic: b.Traffic}).
+		Post(pathV3Traffic)
+	if err != nil {
+		return sendResult{outcome: outcomeRetry, err: c.redact(err)}
+	}
+	res := classifyTraffic(r.StatusCode(), r.Header(), r.Body(), c.now())
+	res.message = c.redactString(res.message)
+	return res
+}
+
+// classifyTraffic decides what to do with a batch from the panel's answer,
+// by status code as the panel's docs ask (a proxy in front of the panel may
+// answer with another body).
+func classifyTraffic(status int, h http.Header, body []byte, now time.Time) sendResult {
+	res := sendResult{status: status}
+	var env struct {
+		Data struct {
+			Status string `json:"status"`
+		} `json:"data"`
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+		Message string `json:"message"` // v2board's own error body
+	}
+	_ = json.Unmarshal(body, &env)
+	res.code = env.Error.Code
+	if res.code == "" {
+		res.code = env.Data.Status
+	}
+	res.message = env.Error.Message
+	if res.message == "" {
+		res.message = env.Message
+	}
+	if len(res.message) > 200 {
+		res.message = res.message[:200] + "..."
+	}
+	switch {
+	case status >= 200 && status < 300:
+		res.outcome = outcomeDone // accepted, deferred or duplicate
+	case status == http.StatusConflict || status == http.StatusUnprocessableEntity:
+		res.outcome = outcomeReject
+	case status == http.StatusRequestEntityTooLarge:
+		res.outcome = outcomeSplit
+	case status == http.StatusNotFound && env.Error.Code == "":
+		res.outcome = outcomeGone
+	case status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500:
+		res.outcome = outcomeRetry
+		res.retryAfter = parseRetryAfter(h.Get("Retry-After"), now)
+	default:
+		// 400, 401, 404 node_not_found, and anything unexpected: the batch is
+		// fine, the node's setup (or something in front of the panel) is not.
+		res.outcome = outcomeSetup
+	}
+	return res
+}
+
+// parseRetryAfter reads Retry-After as seconds or an HTTP date.
+func parseRetryAfter(v string, now time.Time) time.Duration {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0
+	}
+	var d time.Duration
+	if secs, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if secs > int64(maxRetryAfter/time.Second) {
+			return maxRetryAfter
+		}
+		d = time.Duration(secs) * time.Second
+	} else if t, err := http.ParseTime(v); err == nil {
+		d = t.Sub(now)
+	}
+	if d <= 0 {
+		return 0
+	}
+	return min(d, maxRetryAfter)
+}
+
+func (c *Client) retryAt() time.Time {
+	c.traffic.mu.Lock()
+	defer c.traffic.mu.Unlock()
+	return c.traffic.nextTry
+}
+
+func (c *Client) sendSucceeded() {
+	c.traffic.mu.Lock()
+	defer c.traffic.mu.Unlock()
+	c.traffic.failures = 0
+	c.traffic.nextTry = time.Time{}
+}
+
+// retryLater schedules the next resend after an unconfirmed batch and
+// returns the wait.
+func (c *Client) retryLater(retryAfter time.Duration) time.Duration {
+	c.traffic.mu.Lock()
+	defer c.traffic.mu.Unlock()
+	c.traffic.failures++
+	d := backoffBase << min(c.traffic.failures-1, 8)
+	d = min(c.jitter(min(d, backoffMax)), backoffMax)
+	if retryAfter > d {
+		d = min(retryAfter, maxRetryAfter)
+	}
+	c.traffic.nextTry = c.now().Add(d)
+	return d
+}
+
+// holdOff waits a fixed time before the next resend.
+func (c *Client) holdOff(d time.Duration) {
+	c.traffic.mu.Lock()
+	defer c.traffic.mu.Unlock()
+	c.traffic.nextTry = c.now().Add(d)
+}
+
+// defaultJitter spreads the resends of many nodes: d plus or minus 25%.
+func defaultJitter(d time.Duration) time.Duration {
+	if d < 4 {
+		return d
+	}
+	return d - d/4 + rand.N(d/2)
+}

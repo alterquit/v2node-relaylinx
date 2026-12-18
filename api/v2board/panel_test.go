@@ -18,10 +18,11 @@ import (
 
 const testToken = "s3cr3t-node-token"
 
+// newTestClient returns a client pinned to the v1/v2 node API.
 func newTestClient(t *testing.T, url string) *Client {
 	t.Helper()
 	retry := 0
-	c, err := New(&conf.NodeConfig{APIHost: url, NodeID: 7, Key: testToken, Timeout: 2, RetryCount: &retry})
+	c, err := New(&conf.NodeConfig{APIHost: url, NodeID: 7, Key: testToken, Timeout: 2, RetryCount: &retry, APIVersion: conf.APIVersionV1, SpoolDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +81,7 @@ func TestReportTrafficStatusChecked(t *testing.T) {
 	}))
 	defer srv.Close()
 	retry := 3
-	c, _ := New(&conf.NodeConfig{APIHost: srv.URL, NodeID: 7, Key: testToken, Timeout: 2, RetryCount: &retry})
+	c, _ := New(&conf.NodeConfig{APIHost: srv.URL, NodeID: 7, Key: testToken, Timeout: 2, RetryCount: &retry, APIVersion: conf.APIVersionV1})
 	err := c.ReportUserTraffic(context.Background(), []UserTraffic{{UID: 1, Upload: 10, Download: 20}})
 	var se *StatusError
 	if !errors.As(err, &se) || se.Code != http.StatusBadGateway {
