@@ -7,10 +7,9 @@ import "context"
 // the controller does not care which one is active.
 type API interface {
 	// GetNodeInfo returns the node's config, or nil, nil when it has not
-	// changed since the last call.
+	// changed since the last call. A *ConfigError means the panel answered
+	// with a config that cannot be used.
 	GetNodeInfo(ctx context.Context) (*NodeInfo, error)
-	// ForgetNodeInfo makes the next GetNodeInfo report the config as new.
-	ForgetNodeInfo()
 	// GetUserList returns the node's users, or nil, nil when unchanged. An
 	// empty, non-nil list means the panel removed every user.
 	GetUserList(ctx context.Context) ([]UserInfo, error)

@@ -11,8 +11,10 @@ import (
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/wyx2685/v2node/common/counter"
 	"github.com/wyx2685/v2node/common/format"
+	"github.com/wyx2685/v2node/core/app/dispatcher"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/features/inbound"
 	"github.com/xtls/xray-core/infra/conf"
 	"github.com/xtls/xray-core/proxy"
 	"github.com/xtls/xray-core/proxy/anytls"
@@ -31,6 +33,10 @@ func (v *V2Core) GetUserManager(tag string) (proxy.UserManager, error) {
 	if err != nil {
 		return nil, fmt.Errorf("no such inbound tag: %s", err)
 	}
+	return userManagerOf(handler, tag)
+}
+
+func userManagerOf(handler inbound.Handler, tag string) (proxy.UserManager, error) {
 	inboundInstance, ok := handler.(proxy.GetInbound)
 	if !ok {
 		return nil, fmt.Errorf("handler %s is not implement proxy.GetInbound", tag)
@@ -47,6 +53,7 @@ func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo
 	if err != nil {
 		return fmt.Errorf("get user manager error: %s", err)
 	}
+	vc.dropCarried(tag, users)
 	tc := vc.dispatcher.TrafficCounter(tag)
 	vc.users.mapLock.Lock()
 	defer vc.users.mapLock.Unlock()
@@ -76,58 +83,80 @@ func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo
 
 // GetUserTrafficSlice drains the counters of users above the report threshold
 // (in KB, as configured in the panel) and returns them together with any
-// traffic carried over from removed users or failed reports. Counters are
-// drained with an atomic swap, so bytes counted concurrently are not lost.
-// If the report fails, hand the slice back with RestoreUserTraffic.
+// traffic carried over from removed users, failed reports or a replaced core.
+// Counters are drained with an atomic swap, so bytes counted concurrently are
+// not lost. If the report fails, hand the slice back with RestoreUserTraffic.
 func (vc *V2Core) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserTraffic, error) {
-	vc.users.mapLock.Lock()
-	defer vc.users.mapLock.Unlock()
-	byUID := make(map[int]*panel.UserTraffic)
-	order := make([]int, 0)
-	add := func(t panel.UserTraffic) {
-		if cur, ok := byUID[t.UID]; ok {
-			cur.Upload += t.Upload
-			cur.Download += t.Download
-			return
-		}
-		tt := t
-		byUID[t.UID] = &tt
-		order = append(order, t.UID)
-	}
-	for _, t := range vc.users.pending[tag] {
-		add(t)
-	}
-	delete(vc.users.pending, tag)
+	sum := &trafficSum{byUID: make(map[int]*panel.UserTraffic)}
+	vc.users.drain(vc.dispatcher, tag, int64(mintraffic)*1000, sum)
+	vc.carriedTraffic(tag, sum)
+	return sum.slice(), nil
+}
 
-	threshold := int64(mintraffic) * 1000
-	if v, ok := vc.dispatcher.Counter.Load(tag); ok {
-		c := v.(*counter.TrafficCounter)
-		c.Counters.Range(func(key, value interface{}) bool {
-			email := key.(string)
-			traffic := value.(*counter.TrafficStorage)
-			if traffic.UpCounter.Load()+traffic.DownCounter.Load() <= threshold {
-				return true
-			}
-			uid := vc.users.uidMap[email]
-			if uid == 0 {
-				c.Delete(email)
-				return true
-			}
-			up, down := traffic.Drain()
-			if up+down > 0 {
-				add(panel.UserTraffic{UID: uid, Upload: up, Download: down})
-			}
+// trafficSum adds up traffic per user, in the order the users first appear.
+type trafficSum struct {
+	byUID map[int]*panel.UserTraffic
+	order []int
+}
+
+func (s *trafficSum) add(t panel.UserTraffic) {
+	if cur, ok := s.byUID[t.UID]; ok {
+		cur.Upload += t.Upload
+		cur.Download += t.Download
+		return
+	}
+	s.byUID[t.UID] = &t
+	s.order = append(s.order, t.UID)
+}
+
+func (s *trafficSum) slice() []panel.UserTraffic {
+	if len(s.order) == 0 {
+		return nil
+	}
+	out := make([]panel.UserTraffic, 0, len(s.order))
+	for _, uid := range s.order {
+		out = append(out, *s.byUID[uid])
+	}
+	return out
+}
+
+// drain moves the node's pending traffic, and the counters above threshold
+// (bytes), into sum. It returns how many entries it moved.
+func (u *UserMap) drain(d *dispatcher.DefaultDispatcher, tag string, threshold int64, sum *trafficSum) (moved int) {
+	u.mapLock.Lock()
+	defer u.mapLock.Unlock()
+	for _, t := range u.pending[tag] {
+		sum.add(t)
+		moved++
+	}
+	delete(u.pending, tag)
+	if d == nil {
+		return moved
+	}
+	v, ok := d.Counter.Load(tag)
+	if !ok {
+		return moved
+	}
+	c := v.(*counter.TrafficCounter)
+	c.Counters.Range(func(key, value interface{}) bool {
+		email := key.(string)
+		traffic := value.(*counter.TrafficStorage)
+		if traffic.UpCounter.Load()+traffic.DownCounter.Load() <= threshold {
 			return true
-		})
-	}
-	if len(order) == 0 {
-		return nil, nil
-	}
-	trafficSlice := make([]panel.UserTraffic, 0, len(order))
-	for _, uid := range order {
-		trafficSlice = append(trafficSlice, *byUID[uid])
-	}
-	return trafficSlice, nil
+		}
+		uid := u.uidMap[email]
+		if uid == 0 {
+			c.Delete(email)
+			return true
+		}
+		up, down := traffic.Drain()
+		if up+down > 0 {
+			sum.add(panel.UserTraffic{UID: uid, Upload: up, Download: down})
+			moved++
+		}
+		return true
+	})
+	return moved
 }
 
 // RestoreUserTraffic keeps traffic from a failed report so the next report
@@ -158,28 +187,47 @@ func (u *UserMap) addPendingLocked(tag string, t panel.UserTraffic) {
 	u.pending[tag] = append(list, t)
 }
 
-func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
-	var users []*protocol.User
-	switch p.NodeInfo.Type {
+// buildUsers makes the core's accounts for users of this kind of node, in the
+// same order. An account that cannot be built is nil.
+func buildUsers(tag string, info *panel.NodeInfo, users []panel.UserInfo) ([]*protocol.User, error) {
+	switch info.Type {
 	case "vmess":
-		users = buildVmessUsers(p.Tag, p.Users)
+		return buildVmessUsers(tag, users), nil
 	case "vless":
-		users = buildVlessUsers(p.Tag, p.Users, p.Common.Flow)
+		return buildVlessUsers(tag, users, info.Common.Flow), nil
 	case "trojan":
-		users = buildTrojanUsers(p.Tag, p.Users)
+		return buildTrojanUsers(tag, users), nil
 	case "shadowsocks":
-		users = buildSSUsers(p.Tag,
-			p.Users,
-			p.Common.Cipher,
-			p.Common.ServerKey)
+		return buildSSUsers(tag, users, info.Common.Cipher, info.Common.ServerKey), nil
 	case "hysteria2":
-		users = buildHysteria2Users(p.Tag, p.Users)
+		return buildHysteria2Users(tag, users), nil
 	case "tuic":
-		users = buildTuicUsers(p.Tag, p.Users)
+		return buildTuicUsers(tag, users), nil
 	case "anytls":
-		users = buildAnyTLSUsers(p.Tag, p.Users)
+		return buildAnyTLSUsers(tag, users), nil
 	default:
-		return 0, fmt.Errorf("unsupported node type: %s", p.NodeInfo.Type)
+		return nil, fmt.Errorf("unsupported node type: %s", info.Type)
+	}
+}
+
+// addUser hands one account to an inbound.
+func addUser(man proxy.UserManager, u *protocol.User) (*protocol.MemoryUser, error) {
+	if u == nil {
+		return nil, errors.New("invalid account")
+	}
+	mUser, err := u.ToMemoryUser()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return mUser, man.AddUser(ctx, mUser)
+}
+
+func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
+	users, err := buildUsers(p.Tag, p.NodeInfo, p.Users)
+	if err != nil {
+		return 0, err
 	}
 	man, err := v.GetUserManager(p.Tag)
 	if err != nil {
@@ -189,18 +237,7 @@ func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 	defer v.users.mapLock.Unlock()
 	failed := &UserErrors{}
 	for i, u := range users {
-		if u == nil {
-			failed.add(p.Users[i].Uuid, errors.New("invalid account"))
-			continue
-		}
-		mUser, err := u.ToMemoryUser()
-		if err != nil {
-			failed.add(p.Users[i].Uuid, err)
-			continue
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err = man.AddUser(ctx, mUser)
-		cancel()
+		mUser, err := addUser(man, u)
 		if err != nil {
 			failed.add(p.Users[i].Uuid, err)
 			continue

@@ -95,7 +95,6 @@ func TestDetectInconclusiveRetriesSoon(t *testing.T) {
 		t.Fatal("switched before the retry interval")
 	}
 	advance(c, 31*time.Second)
-	c.ForgetNodeInfo()
 	if _, err := c.GetNodeInfo(ctx); err != nil {
 		t.Fatal(err)
 	}

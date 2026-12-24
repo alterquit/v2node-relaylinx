@@ -122,10 +122,6 @@ func TestV3ConditionalReads(t *testing.T) {
 	if reqs[1].IfMatch != `"cfg1"` || reqs[1].Status != 304 || reqs[3].IfMatch != `"u1"` || reqs[3].Status != 304 {
 		t.Fatalf("ETags not sent back: %+v", reqs)
 	}
-	c.ForgetNodeInfo()
-	if n, err := c.GetNodeInfo(ctx); err != nil || n == nil {
-		t.Fatalf("after ForgetNodeInfo the config must be new again: %v %v", n, err)
-	}
 }
 
 func TestV3ErrorsDoNotLeakToken(t *testing.T) {

@@ -114,6 +114,7 @@ func (p *Conf) LoadFromPath(filePath string) error {
 	if p.SpoolMaxMB == 0 {
 		p.SpoolMaxMB = DefaultSpoolMaxMB
 	}
+	seen := make(map[string]int)
 	for i := range p.NodeConfigs {
 		n := &p.NodeConfigs[i]
 		if n.RetryCount == nil {
@@ -122,6 +123,11 @@ func (p *Conf) LoadFromPath(filePath string) error {
 		if err := n.validate(); err != nil {
 			return fmt.Errorf("Nodes[%d]: %w", i, err)
 		}
+		key := fmt.Sprintf("%s-%d", n.APIHost, n.NodeID)
+		if j, ok := seen[key]; ok {
+			return fmt.Errorf("Nodes[%d] is the same node as Nodes[%d]", i, j)
+		}
+		seen[key] = i
 		n.SpoolDir = filepath.Join(spoolBase, SpoolName(n.APIHost, n.NodeID))
 		n.SpoolMaxBytes = int64(p.SpoolMaxMB) << 20
 	}

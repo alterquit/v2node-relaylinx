@@ -28,13 +28,15 @@ type AddUsersParams struct {
 
 type V2Core struct {
 	Config     *conf.Conf
-	ReloadCh   chan struct{}
 	access     sync.Mutex
 	Server     *core.Instance
 	users      *UserMap
 	ihm        inbound.Manager
 	ohm        outbound.Manager
 	dispatcher *dispatcher.DefaultDispatcher
+
+	carryLock sync.Mutex
+	carries   map[string][]*Carry // by node tag, see Carry
 }
 
 type UserMap struct {
@@ -66,19 +68,21 @@ func (v *V2Core) Start(infos []*panel.NodeInfo) error {
 	if err := v.Server.Start(); err != nil {
 		return err
 	}
+	if len(infos) > 0 {
+		log.Info("Xray Core Version: ", core.Version())
+	}
 	v.ihm = v.Server.GetFeature(inbound.ManagerType()).(inbound.Manager)
 	v.ohm = v.Server.GetFeature(outbound.ManagerType()).(outbound.Manager)
 	v.dispatcher = v.Server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
 	return nil
 }
 
+// Close stops the core. The managers and the dispatcher stay readable: a task
+// that is still running then gets an error instead of a nil pointer, and the
+// counters go on being read through Carry.
 func (v *V2Core) Close() error {
 	v.access.Lock()
 	defer v.access.Unlock()
-	v.Config = nil
-	v.ihm = nil
-	v.ohm = nil
-	v.dispatcher = nil
 	if v.Server == nil {
 		return nil
 	}
@@ -138,6 +142,5 @@ func getCore(c *conf.Conf, infos []*panel.NodeInfo) (*core.Instance, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create instance: %w", err)
 	}
-	log.Info("Xray Core Version: ", core.Version())
 	return server, nil
 }

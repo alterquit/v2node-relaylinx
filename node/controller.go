@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -21,8 +22,12 @@ type Controller struct {
 	limiter                 *limiter.Limiter
 	userList                []panel.UserInfo
 	aliveMap                map[int]int
+	listLock                sync.Mutex // userList and aliveMap
 	conf                    *conf.NodeConfig
 	info                    *panel.NodeInfo
+	state                   *state
+	changed                 chan<- struct{} // a new config is waiting in state
+	stuck                   chan struct{}   // a task hangs, see task.Task
 	nodeInfoMonitorPeriodic *task.Task
 	userReportPeriodic      *task.Task
 	renewCertPeriodic       *task.Task
@@ -34,14 +39,32 @@ type trafficCounters interface {
 	RestoreUserTraffic(tag string, traffic []panel.UserTraffic)
 }
 
-// NewController return a Node controller with default parameters.
-func NewController(api panel.API, conf *conf.NodeConfig, info *panel.NodeInfo) *Controller {
-	controller := &Controller{
-		apiClient: api,
-		info:      info,
-		conf:      conf,
+// launch is everything a node needs to start. It is complete before the
+// running core is touched.
+type launch struct {
+	conf  conf.NodeConfig
+	api   panel.API
+	info  *panel.NodeInfo
+	users []panel.UserInfo
+	alive map[int]int
+}
+
+func newController(l *launch, st *state) *Controller {
+	return &Controller{
+		apiClient: l.api,
+		conf:      &l.conf,
+		info:      l.info,
+		userList:  l.users,
+		aliveMap:  l.alive,
+		state:     st,
 	}
-	return controller
+}
+
+// lists returns the node's users and online counts as last synced.
+func (c *Controller) lists() ([]panel.UserInfo, map[int]int) {
+	c.listLock.Lock()
+	defer c.listLock.Unlock()
+	return c.userList, c.aliveMap
 }
 
 // Start implement the Start() function of the service interface
@@ -50,31 +73,11 @@ func (c *Controller) Start(x *core.V2Core) error {
 	c.server = x
 	c.counters = x
 	var err error
-	// First fetch Node Info
 	node := c.info
-	if node == nil {
-		c.info, err = c.apiClient.GetNodeInfo(context.Background())
-		if err != nil {
-			return fmt.Errorf("get node info error: %s", err)
-		}
-		node = c.info
-	}
-	// Update user
-	c.userList, err = c.apiClient.GetUserList(context.Background())
-	if err != nil {
-		return fmt.Errorf("get user list error: %s", err)
-	}
-	if c.userList == nil {
-		c.userList = []panel.UserInfo{}
-	}
 	if len(c.userList) == 0 {
 		// Start anyway: users assigned later are picked up by the next sync,
 		// instead of the service failing and restarting in a loop.
 		log.WithField("tag", node.Tag).Warn("Panel returned no users for this node yet")
-	}
-	c.aliveMap, err = c.apiClient.GetUserAlive(context.Background())
-	if err != nil {
-		return fmt.Errorf("failed to get user alive list: %s", err)
 	}
 	c.tag = node.Tag
 
@@ -107,7 +110,6 @@ func (c *Controller) Start(x *core.V2Core) error {
 		c.userList = withoutFailed(c.userList, err)
 	}
 	log.WithField("tag", c.tag).Infof("Added %d new users", added)
-	c.info = node
 	c.startTasks(node)
 	// Resend v3 traffic batches left on disk by the last run (or by a final
 	// report that could not reach the panel) now, not one push interval

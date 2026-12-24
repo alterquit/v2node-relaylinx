@@ -61,6 +61,18 @@ func (d *DefaultDispatcher) UnregisterUser(email string) {
 	}
 }
 
+// HasLinks reports whether the user has a live link here.
+func (d *DefaultDispatcher) HasLinks(email string) bool {
+	value, ok := d.linkManagers.Load(email)
+	if !ok {
+		return false
+	}
+	manager := value.(*LinkManager)
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	return len(manager.links) > 0
+}
+
 // trackLink registers the link with the user's manager. readers are the pipe
 // ends to interrupt when the user is removed (both directions where the link
 // has them). It returns false when the user is no longer registered (removed,

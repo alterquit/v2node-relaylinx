@@ -16,7 +16,6 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/wyx2685/v2node/common/spool"
 	"github.com/wyx2685/v2node/conf"
-	"github.com/wyx2685/v2node/core"
 	"github.com/wyx2685/v2node/limiter"
 	"github.com/wyx2685/v2node/node"
 )
@@ -117,33 +116,18 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	}
 	//init limiter
 	limiter.Init()
-	//get node info
-	nodes, err := node.New(c.NodeConfigs)
-	if err != nil {
-		log.WithField("err", err).Error("Get node info failed")
-		os.Exit(1)
-	}
-	log.Info("Got nodes info from server")
-	//core
-	var reloadCh = make(chan struct{}, 1)
-	v2core := core.New(c)
-	v2core.ReloadCh = reloadCh
-	if err = v2core.Start(nodes.NodeInfos); err != nil {
-		log.WithField("err", err).Error("Start core failed")
-		os.Exit(1)
-	}
-	//node
-	if err = nodes.Start(c.NodeConfigs, v2core); err != nil {
-		log.WithField("err", err).Error("Run nodes failed")
-		shutdown(nodes, v2core)
+	nodes := node.New()
+	if err := nodes.Load(c); err != nil {
+		log.WithField("err", err).Error("Start nodes failed")
 		os.Exit(1)
 	}
 	log.Info("Nodes started")
+	fileCh := make(chan struct{}, 1)
 	if watch {
 		// On file change, just signal reload; do not run reload concurrently here
-		err = c.Watch(config, func() {
+		err := c.Watch(config, func() {
 			select {
-			case reloadCh <- struct{}{}:
+			case fileCh <- struct{}{}:
 			default: // drop if a reload is already queued
 			}
 		})
@@ -157,21 +141,22 @@ func serverHandle(_ *cobra.Command, _ []string) {
 	osSignals := make(chan os.Signal, 1)
 	signal.Notify(osSignals, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 
+	// Nodes that do not run what they should are tried again now and then.
+	retry := time.NewTicker(time.Minute)
+	defer retry.Stop()
+
 	for {
 		select {
 		case sig := <-osSignals:
 			if sig == syscall.SIGHUP {
-				select {
-				case reloadCh <- struct{}{}:
-				default:
-				}
+				reload(nodes)
 				continue
 			}
 			log.Info("收到退出信号，正在关闭程序...")
 			// Stop cleanly so the last traffic counts are reported to the panel.
 			done := make(chan struct{})
 			go func() {
-				shutdown(nodes, v2core)
+				nodes.Close()
 				close(done)
 			}()
 			select {
@@ -183,82 +168,55 @@ func serverHandle(_ *cobra.Command, _ []string) {
 				log.Errorf("TRAFFIC NOT COUNTED: %d traffic batches were neither accepted by the panel nor written to disk and are lost with this process", n)
 			}
 			os.Exit(0)
-		case <-reloadCh:
-			log.Info("收到重启信号，正在重新加载配置...")
-			if err := reload(config, &nodes, &v2core); err != nil {
-				var fatal *fatalReloadError
-				if errors.As(err, &fatal) {
-					// The old core is already gone: exit so the service
-					// manager restarts v2node from a clean state.
-					log.WithField("err", err).Fatal("重启失败")
-				}
-				log.WithField("err", err).Error("重启失败，继续使用当前配置运行")
-				continue
+		case <-fileCh:
+			reload(nodes)
+		case <-nodes.Stuck():
+			reload(nodes)
+		case <-nodes.Changed():
+			refresh(nodes)
+		case <-retry.C:
+			if nodes.Waiting() {
+				refresh(nodes)
 			}
-			log.Info("重启成功")
 		}
 	}
 }
 
-func shutdown(nodes *node.Node, v2core *core.V2Core) {
-	if nodes != nil {
-		if err := nodes.Close(); err != nil {
-			log.WithField("err", err).Warn("Close nodes failed")
-		}
+// reload reads the config file and the panel again and rebuilds everything.
+// What cannot be read leaves the nodes running as they are.
+func reload(nodes *node.Nodes) {
+	log.Info("收到重启信号，正在重新加载配置...")
+	c := conf.New()
+	err := c.LoadFromPath(config)
+	if err == nil {
+		err = nodes.Load(c)
 	}
-	if v2core != nil {
-		if err := v2core.Close(); err != nil {
-			log.WithField("err", err).Warn("Close core failed")
-		}
-	}
-}
-
-type fatalReloadError struct{ err error }
-
-func (e *fatalReloadError) Error() string { return e.err.Error() }
-func (e *fatalReloadError) Unwrap() error { return e.err }
-
-// reload rebuilds the core and nodes from the config file. Everything that
-// can fail without side effects (parsing the config, fetching node info from
-// the panel) happens before the running instance is stopped, so a typo in
-// the config or a panel outage no longer takes a working node down.
-func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
-	// Preserve old reload channel so new core continues to receive signals
-	var oldReloadCh chan struct{}
-	if *v2core != nil {
-		oldReloadCh = (*v2core).ReloadCh
-	}
-
-	newConf := conf.New()
-	if err := newConf.LoadFromPath(config); err != nil {
-		return err
-	}
-	newNodes, err := node.New(newConf.NodeConfigs)
 	if err != nil {
-		return fmt.Errorf("fetch node info: %w", err)
+		reloadFailed(nodes, err)
+		return
 	}
+	applyLogConfig(c)
+	log.Info("重启成功")
+}
 
-	if err := (*nodes).Close(); err != nil {
-		log.WithField("err", err).Warn("Close nodes failed")
+// refresh takes over what the panel changed. The nodes log why a new config
+// is refused; nothing running is touched then.
+func refresh(nodes *node.Nodes) {
+	changed, err := nodes.Refresh()
+	if err != nil {
+		reloadFailed(nodes, err)
+		return
 	}
-	if err := (*v2core).Close(); err != nil {
-		log.WithField("err", err).Warn("Close core failed")
+	if changed {
+		log.Info("重启成功")
 	}
-	applyLogConfig(newConf)
+}
 
-	newCore := core.New(newConf)
-	// Reattach reload channel
-	newCore.ReloadCh = oldReloadCh
-	if err := newCore.Start(newNodes.NodeInfos); err != nil {
-		return &fatalReloadError{err}
+func reloadFailed(nodes *node.Nodes, err error) {
+	if !nodes.Running() {
+		// The old core is already gone: exit so the service manager restarts
+		// v2node from a clean state.
+		log.WithField("err", err).Fatal("重启失败")
 	}
-	if err := newNodes.Start(newConf.NodeConfigs, newCore); err != nil {
-		return &fatalReloadError{err}
-	}
-
-	*nodes = newNodes
-	*v2core = newCore
-
-	runtime.GC()
-	return nil
+	log.WithField("err", err).Error("重启失败，继续使用当前配置运行")
 }

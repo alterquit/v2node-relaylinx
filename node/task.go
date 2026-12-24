@@ -17,14 +17,14 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 		Name:     "nodeInfoMonitor",
 		Interval: node.PullInterval,
 		Execute:  c.nodeInfoMonitor,
-		ReloadCh: c.server.ReloadCh,
+		ReloadCh: c.stuck,
 	}
 	// fetch user list task
 	c.userReportPeriodic = &task.Task{
 		Name:     "reportUserTrafficTask",
 		Interval: node.PushInterval,
 		Execute:  c.reportUserTrafficTask,
-		ReloadCh: c.server.ReloadCh,
+		ReloadCh: c.stuck,
 	}
 	log.WithField("tag", c.tag).Info("Start monitor node status")
 	// delay to start nodeInfoMonitor
@@ -39,7 +39,7 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 				Name:     "renewCertTask",
 				Interval: time.Hour * 24,
 				Execute:  c.renewCertTask,
-				ReloadCh: c.server.ReloadCh,
+				ReloadCh: c.stuck,
 			}
 			log.WithField("tag", c.tag).Info("Start renew cert")
 			// delay to start renewCert
@@ -67,31 +67,34 @@ func withoutFailed(users []panel.UserInfo, err error) []panel.UserInfo {
 func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 	// get node info
 	newN, err := c.apiClient.GetNodeInfo(ctx)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
-		}
+	var bad *panel.ConfigError
+	switch {
+	case errors.As(err, &bad):
+		// The node runs on with what it has, so its users are still synced.
+		c.state.refuse(refusal{hash: bad.Hash, reason: bad.Error(), unread: true}, true)
+	case errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+		return err
+	case err != nil:
 		log.WithFields(log.Fields{
 			"tag": c.tag,
 			"err": err,
 		}).Error("Get node info failed")
 		return nil
-	}
-	if newN != nil {
+	case newN == nil:
+		c.state.same()
+		log.WithField("tag", c.tag).Debug("Node info no change")
+	case newN.Hash == c.info.Hash:
+		c.state.back()
+	case c.state.offer(newN):
 		log.WithField("tag", c.tag).Info("Got new node info, reload")
-		if c.server.ReloadCh != nil {
-			select {
-			case c.server.ReloadCh <- struct{}{}:
-			default:
-			}
-		} else {
-			log.WithField("tag", c.tag).Error("Node info changed but no reload channel is set")
+		select {
+		case c.changed <- struct{}{}:
+		default: // a reload is already due
 		}
-		c.apiClient.ForgetNodeInfo()
-		// The whole node is about to be rebuilt; syncing users now is wasted work.
+		// The whole node is about to be rebuilt; syncing users now is wasted
+		// work. If it is not rebuilt, the next round syncs them.
 		return nil
 	}
-	log.WithField("tag", c.tag).Debug("Node info no change")
 
 	// get user info
 	newU, err := c.apiClient.GetUserList(ctx)
@@ -121,6 +124,9 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 	// update alive list
 	if newA != nil {
 		c.limiter.SetAliveList(newA)
+		c.listLock.Lock()
+		c.aliveMap = newA
+		c.listLock.Unlock()
 	}
 	// nil means HTTP 304 (unchanged); an empty, non-nil list means the panel
 	// really has no users for this node any more and they must be removed.
@@ -156,7 +162,9 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 		// update Limiter
 		c.limiter.UpdateUser(c.tag, added, deleted, modified)
 	}
+	c.listLock.Lock()
 	c.userList = newU
+	c.listLock.Unlock()
 	log.WithField("tag", c.tag).Infof("%d user deleted, %d user added, %d user modified", len(deleted), len(added), len(modified))
 	return nil
 }

@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -28,7 +29,19 @@ type NodeInfo struct {
 	PullInterval time.Duration
 	Tag          string
 	Common       *CommonNode
+	// Hash identifies the panel's answer this was read from.
+	Hash string
 }
+
+// ConfigError means the panel answered, but with a config this node cannot
+// use: asking again changes nothing until somebody corrects the node's form.
+type ConfigError struct {
+	Hash string // of the answer, as in NodeInfo.Hash
+	Err  error
+}
+
+func (e *ConfigError) Error() string { return e.Err.Error() }
+func (e *ConfigError) Unwrap() error { return e.Err }
 
 type CommonNode struct {
 	Protocol   string      `json:"protocol"`
@@ -155,14 +168,30 @@ func (c *Client) getNodeInfo(ctx context.Context, v3 bool) (node *NodeInfo, err 
 	if c.responseBodyHash == newBodyHash {
 		return nil, nil
 	}
-	node = &NodeInfo{
+	node, err = c.parseNodeInfo(r.Body())
+	if err != nil {
+		// Not remembered below, so a body that failed to parse is read again
+		// instead of being treated as "unchanged".
+		return nil, &ConfigError{Hash: newBodyHash, Err: c.redact(err)}
+	}
+	node.Hash = newBodyHash
+	c.responseBodyHash = newBodyHash
+	c.nodeEtag = r.Header().Get("ETag")
+	return node, nil
+}
+
+func (c *Client) parseNodeInfo(body []byte) (*NodeInfo, error) {
+	node := &NodeInfo{
 		Id: c.NodeId,
 	}
 	// parse protocol params
 	cm := &CommonNode{}
-	err = json.Unmarshal(r.Body(), cm)
-	if err != nil {
+	if err := json.Unmarshal(body, cm); err != nil {
 		return nil, fmt.Errorf("decode node params error: %s", err)
+	}
+	if string(bytes.TrimSpace(cm.NetworkSettings)) == "[]" {
+		// An empty object in the panel's form: PHP sends it as a list.
+		cm.NetworkSettings = json.RawMessage("{}")
 	}
 	switch cm.Protocol {
 	case "vmess", "trojan", "hysteria2", "tuic", "anytls", "vless":
@@ -217,20 +246,29 @@ func (c *Client) getNodeInfo(ctx context.Context, v3 bool) (node *NodeInfo, err 
 	node.PullInterval = intervalToTime(cm.BaseConfig.PullInterval)
 
 	node.Common = cm
-	// Remember the response only once it has been accepted, so a body that
-	// failed to parse is retried instead of being treated as "unchanged".
-	c.responseBodyHash = newBodyHash
-	c.nodeEtag = r.Header().Get("ETag")
 	return node, nil
 }
 
-// ForgetNodeInfo makes the next GetNodeInfo report the current config as new.
-// Used after asking for a reload, so a reload that fails (and keeps the old
-// node running) is retried on the next poll instead of being skipped because
-// the config looks unchanged.
-func (c *Client) ForgetNodeInfo() {
-	c.responseBodyHash = ""
-	c.nodeEtag = ""
+// Scrub takes the node's keys and passwords out of a message: the core names
+// the value it does not like, and that may be one of them.
+func (n *NodeInfo) Scrub(msg string) string {
+	if n == nil || n.Common == nil {
+		return msg
+	}
+	cm := n.Common
+	secrets := []string{cm.ServerKey, cm.ObfsPassword, cm.EncryptionSettings.PrivateKey,
+		cm.TlsSettings.PrivateKey, cm.TlsSettings.Mldsa65Seed, cm.TlsSettings.TlsKey}
+	if cm.CertInfo != nil {
+		for _, v := range cm.CertInfo.DNSEnv {
+			secrets = append(secrets, v)
+		}
+	}
+	for _, s := range secrets {
+		if s != "" {
+			msg = strings.ReplaceAll(msg, s, "***")
+		}
+	}
+	return msg
 }
 
 // intervalToTime converts the panel's push/pull interval (seconds, as a number
