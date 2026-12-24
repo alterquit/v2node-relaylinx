@@ -41,9 +41,34 @@ What this changes in practice:
 | Any task error stopped that periodic task forever (e.g. cert renewal after one failure). | Errors are logged and the schedule continues. |
 | A single slow panel response (task timeout) restarted the whole core, dropping every connection. | Reload only after 3 consecutive timeouts. |
 | Reload stopped the running core first, then parsed the config; a typo or panel outage took the node down (then `Panic`). | Config and node info are loaded first; on failure the node keeps running. |
+| One value in a node's form the core cannot take (a number the form turned into text) ended the process, and with it every node on the server, again on every restart. | Checked next to the running core first, see "Reloads" below. |
+| Connections stay open when a reload replaces the core, but their traffic was never reported after that. | The new core reads the old one's counters until its last connection has ended. Verified: a 300 MB download across two reloads, counted to the byte (before: 327 of 896 MB). |
 | Config watcher watched the file inode, so editors and scripts that replace the file silently ended the watch; it also re-parsed the config racing the main goroutine. | Watches the directory, debounced; SIGHUP also reloads. |
 | Log output set to a nil file when it could not be opened. | Keeps the current output. |
 | Missing `base_config` panicked; a body that failed to parse was cached as "unchanged" and never retried. | Defaults (60 s, minimum 5 s) and the hash/ETag are only stored after a successful parse. |
+
+### Reloads
+
+All nodes of a server share one Xray core, so changing one node replaces the core for all of them
+(`node/node.go`). The order is:
+
+1. The node's monitor sees a new config and hands it over; the running controllers go on.
+2. `core.Check` builds the config next to the running core: inbound, one user, DNS, outbounds, rules, and it
+   opens the port if no running node holds it. Certificates are fetched here too.
+3. If that fails, nothing is stopped. The reason is logged once per config, without the node token and
+   without the node's keys. The node goes on with its last working config and its users stay in sync. The
+   config is tried again when it changes, and by itself after 1, 2, 4 ... 30 minutes, since the cause can
+   be outside the panel (a port in use, a missing certificate file). Undoing the change in the form changes nothing
+   on the server.
+4. Only then are the nodes stopped (each reports its traffic) and started on a new core. If one does not
+   start after all, it goes back to its last working config and its new one waits an hour or for a change.
+   If the core itself does not start, all go back.
+5. What a node could not report, and connections still open on the old core, move to the new one
+   (`core/carry.go`).
+
+A changed config file and SIGHUP read everything again. If a node of the file gets no answer (a wrong id or
+key, a panel that is down), nothing changes. On the first start such nodes, and refused ones, are left out
+and tried again every minute; with no node left v2node exits, and systemd tries again.
 
 ## 3. Security
 

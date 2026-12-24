@@ -18,6 +18,15 @@ without moving a node to v3, set `"ApiVersion": "v1"` first.
 
 **Fixed**
 
+- **One wrong value in a node's form in the panel stopped every node on the server**, again every 10
+  seconds until the form was corrected. A new config is now checked before anything is stopped. If the core
+  cannot take it, the node keeps its last working config, the other nodes are not touched, and the log says
+  why, once. The corrected value is taken over by itself.
+- When v2node starts, a node with a wrong config or without an answer from the panel no longer keeps the
+  others from starting. It joins by itself once it works. v2node exits only when no node can run.
+- **Traffic of connections that stay open across a reload was not counted** from the reload on. It is now, and
+  removing a user ends those connections too.
+- Two entries for the same node in the config file are refused with a clear message.
 - The node token could still show in a log line when it held characters that are escaped in a URL.
 - Error pages from a proxy are logged as one short line.
 

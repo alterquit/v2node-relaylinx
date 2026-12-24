@@ -73,6 +73,11 @@ NODES = {
 }
 
 
+# What the panel's form makes of node 2's transport settings. It turns a bare
+# number or a switch into text, which the core does not take ("bad").
+FORMS = {"original": None, "bad": {"acceptProxyProtocol": "1"}, "good": {"acceptProxyProtocol": False}}
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -213,6 +218,8 @@ class H(BaseHTTPRequestHandler):
                 for k in ("traffic_fail", "traffic_lost"):
                     if k in q:
                         STATE[k] = int(q[k])
+                if "form" in q:
+                    NODES[2]["network_settings"] = FORMS[q["form"]]
                 if "meta" in q:
                     STATE["meta"] = q["meta"] == "1"
                 if "restore" in q:

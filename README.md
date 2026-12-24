@@ -68,6 +68,12 @@ wget -N https://raw.githubusercontent.com/alterquit/v2node-relaylinx/main/script
 
 详细设计见 `REWORK.md` 第 7 节。
 
+## 面板配置有误时
+
+节点的新配置会先检查再生效。内核不接受的配置（例如传输协议 JSON 里的数字被面板存成了文本、端口被其他程序占用）不会影响正在运行的服务：该节点继续使用上一份可用的配置，同机其他节点不受影响，日志里会以错误级别写明原因（`The config from the panel cannot be used`，同一原因只写一次）。在面板改正后自动生效，无需重启。
+
+启动时配置有误的节点会被跳过，其余节点正常启动；改正后自动加入。只有全部节点都无法启动时 v2node 才会退出。
+
 ## 发布新版本
 
 在 GitHub 的 Actions → Build and Release → Run workflow 中填写版本号（例如 `v0.5.1`）即可，或者推送一个 `v*` 标签：

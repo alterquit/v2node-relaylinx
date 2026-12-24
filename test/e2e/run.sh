@@ -5,7 +5,10 @@
 #
 # Checks: traffic is reported exactly once even when the panel fails pushes,
 # removed users are disconnected (VLESS and Shadowsocks), the last traffic is
-# flushed on SIGTERM, and a broken config file does not take the node down.
+# flushed on SIGTERM, a broken config file does not take the node down, and
+# neither does a value in the panel that the core cannot take: the node keeps
+# its last working config, the others are not touched, and a connection that
+# stays open across the reload that follows is counted to the last byte.
 # A second mock panel offers the v3 node API (node 3): v2node must find it
 # through /api/v3/meta, send the token only in the Authorization header,
 # resend a batch whose answer was lost with the same batch id (counted once),
@@ -85,6 +88,22 @@ check "node survives a broken config" 'kill -0 $VP && [ "$(fetch 10808 small.bin
 cp "$W/config.good" "$W/c.tmp"; mv "$W/c.tmp" "$W/config.json"; sleep 8
 check "node reloads a fixed config" 'grep -q "重启成功" "$W/v2node.log" && [ "$(fetch 10808 small.bin)" = 300000 ]'
 
+# 2b. a bad value in the panel's form of one node (node 2)
+refused() { grep -c "cannot be used" "$W/v2node.log"; }
+reloads() { grep -c "重启成功" "$W/v2node.log"; }
+sleep 4; read _ before101 <<<"$(state 101)"; before=$(reloads)
+(curl -s --socks5-hostname 127.0.0.1:10808 --limit-rate 1M -o /dev/null -w '%{size_download}' http://127.0.0.1:18090/big.bin > "$W/across") & AC=$!
+sleep 1; curl -s "http://127.0.0.1:18080/control?form=bad" >/dev/null; sleep 9
+check "v2node survives a bad value in the panel" 'kill -0 $VP'
+check "the reason is logged once" '[ "$(refused)" = 1 ]'
+check "nothing was reloaded" '[ "$(reloads)" = "$before" ]'
+check "the node with the bad value serves with its last config" '[ "$(fetch 10809 small.bin)" = 300000 ]'
+curl -s "http://127.0.0.1:18080/control?form=good" >/dev/null; sleep 5
+check "the corrected value is taken over" '[ "$(reloads)" = $((before+1)) ] && [ "$(fetch 10809 small.bin)" = 300000 ]'
+wait $AC; sleep 5; read _ after101 <<<"$(state 101)"
+check "a download on the other node went on throughout ($(cat "$W/across") bytes)" '[ "$(cat "$W/across")" = 20000000 ]'
+check "and was counted in full ($((after101-before101)) bytes)" '[ $((after101-before101)) -ge 20000000 ] && [ $((after101-before101)) -lt 20100000 ]'
+
 # 3. removed users are disconnected
 for p in 10808 10809; do (curl -s --socks5-hostname 127.0.0.1:$p --limit-rate 2M -o /dev/null -w '%{size_download}' http://127.0.0.1:18090/huge.bin > "$W/slow-$p"; echo " $?" >> "$W/slow-$p") & done
 sleep 2; curl -s "http://127.0.0.1:18080/control?remove_user=1:101" >/dev/null; curl -s "http://127.0.0.1:18080/control?remove_user=2:201" >/dev/null
@@ -105,8 +124,10 @@ check "node token never appears in the log" '! grep -q "e2e-token" "$W/v2node.lo
 check "traffic since the last push is flushed on exit ($((after-before)) bytes)" '[ $((after-before)) -ge 300000 ]'
 check "unconfirmed v3 traffic is on disk after exit ($(ls "$SPOOL3" 2>/dev/null | wc -l) batches)" '[ -n "$(ls -A "$SPOOL3" 2>/dev/null)" ]'
 
-# 5. the next start sends the batches left on disk
+# 5. the next start sends the batches left on disk, and a bad value in one
+# node's form does not keep the others from starting
 curl -s "http://127.0.0.1:18081/control?traffic_fail=0" >/dev/null
+curl -s "http://127.0.0.1:18080/control?form=bad" >/dev/null
 "$V2NODE" server -c "$W/config.json" >> "$W/v2node.log" 2>&1 & VP=$!
 for i in $(seq 1 40); do
   read _ _ after301 _ _ _ <<<"$(state3)"
@@ -114,6 +135,10 @@ for i in $(seq 1 40); do
 done
 check "v3 batches left on disk are sent after a restart ($((after301-before301)) bytes)" '[ $((after301-before301)) -ge 300000 ] && [ $((after301-before301)) -lt 400000 ]'
 check "v3 spool empty after the resend" '[ -z "$(ls -A "$SPOOL3" 2>/dev/null)" ]'
+check "the good nodes start without the bad one" '[ "$(fetch 10808 small.bin)" = 300000 ] && [ "$(fetch 10809 small.bin)" != 300000 ]'
+curl -s "http://127.0.0.1:18080/control?form=original" >/dev/null
+for i in $(seq 1 70); do [ "$(fetch 10809 small.bin)" = 300000 ] && break; sleep 1; done
+check "the left-out node starts by itself once corrected" '[ "$(fetch 10809 small.bin)" = 300000 ]'
 kill -TERM $VP; for i in $(seq 1 100); do kill -0 $VP 2>/dev/null || break; sleep 0.2; done
 check "node token never appears in the log after the restart" '! grep -q "e2e-token" "$W/v2node.log"'
 echo; echo "$pass passed, $fail failed"

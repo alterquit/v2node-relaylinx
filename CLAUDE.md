@@ -18,6 +18,8 @@ node API, and to the Relaylinx overlay's v3 node API when `/api/v3/meta` lists
   either into a v3 batch or into a v1 push, and a v3 batch never goes through
   v1. Never add automatic retries of POSTs.
 - Keep the node token out of URLs and logs on v3, and out of error logs on v1/v2.
+- Nothing that runs is stopped before the new config has passed `core.Check`, and one node's bad config
+  never stops another (REWORK.md, "Reloads"). A panel form accepts anything.
 - The panel API is not ours to change: v1/v2 behaviour must stay compatible with
   an unmodified panel.
 
