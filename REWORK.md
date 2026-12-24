@@ -112,7 +112,7 @@ on the bundled core with users added and removed.
 
 ## 7. Relaylinx node API v3
 
-Branch `feat/node-api-v3`. The panel side is `docs/node-api-v3.md` and
+Since v0.6.0. The panel side is `docs/node-api-v3.md` and
 `packages/relaylinx-core/openapi/node-v3.yaml` in `relaylinx-panel`. v1/v2
 keep working unchanged against a plain V2Board.
 
@@ -128,27 +128,39 @@ keep working unchanged against a plain V2Board.
 ### Choosing the API (`ApiVersion`, per node)
 
 - `auto` (default): on the first request the node reads `GET /api/v3/meta`
-  (no token). `node-v3` in `data.features` means v3; a 404, another status,
-  or no `node-v3` means v1/v2. A panel that cannot answer (network error,
-  timeout, 408, 429, 5xx) leaves the previous decision in place (v1/v2 at
-  first) and is asked again after a minute. A clear answer is rechecked every
-  hour, and a v3 route answering 404 without the v3 error body (the overlay
-  was removed or `RELAYLINX_NODE_API=false`) triggers a recheck right away,
-  at most once a minute; when v3 is gone the request is repeated on v1/v2. A
-  404 `node_not_found` is a setup error, not a missing API.
-- `v1`: always v1/v2, exactly as before; meta is never read.
-- `v3`: always v3; never falls back.
+  (no token). With `node-v3` in `data.features` it also makes one real v3
+  request (`/api/v3/node/config`, with the token): meta is public, so it says
+  nothing about a proxy that drops the Authorization header or a firewall in
+  front of `/api/v3/node`. Only when that works does the node use v3. A 404,
+  another status, or no `node-v3` means v1/v2. A panel that cannot answer
+  (network error, timeout, 408, 429, 5xx) leaves the previous decision in
+  place and is asked again after a minute; a clear answer is rechecked every
+  hour, a v3 that is offered but does not work every 10 minutes.
+- When v3 stops working, a read (config, users, alive list) or an online
+  report that the panel answered with an error is repeated on v1/v2 at once,
+  so the node never lacks users or config because of v3. After three such
+  misses in a row it goes back to v1/v2. No answer at all is not v3's fault
+  (v1/v2 would only wait for the same timeout), and 404 `node_not_found` is a
+  setup error; neither makes it leave v3.
+- When only traffic is refused, batches wait on disk. After 15 minutes of
+  refusals (answers, not silence) new traffic goes through v1/v2, if v1/v2
+  answers. The node returns to v3 once the waiting batches are accepted.
+- `v1`: always v1/v2; meta is never read. `v3`: always v3; never falls back.
+
+A slice of traffic is in exactly one place: a v3 batch or a v1 push. Batches
+only ever go to `/api/v3/node/traffic`, whichever API new traffic uses, also
+with `ApiVersion: v1` and also when meta no longer lists v3. That is how a
+panel in `RELAYLINX_NODE_API=drain` gets the last ones.
 
 The v1/v2 and v3 routes share the ETag and body-hash state, so switching in
 auto mode neither reloads the node nor resends the user list.
 
 ### Code layout
 
-- `api/v2board/api.go`: `panel.API`, the interface `node/` uses (`GetNodeInfo`,
-  `ForgetNodeInfo`, `GetUserList`, `GetUserAlive`, `ReportUserTraffic`,
-  `RetryPendingTraffic`, `ReportNodeOnlineUsers`). `*panel.Client` implements
-  it for both APIs and picks one per call.
-- `api/v2board/detect.go`: meta probe and the auto-mode state.
+- `api/v2board/api.go`: `panel.API`, the interface `node/` uses. `*panel.Client`
+  implements it for both APIs and picks one per call.
+- `api/v2board/detect.go`: meta probe, the check that v3 works, `callAPI` (the
+  repeat on v1/v2), leaving v3.
 - `api/v2board/v3.go`: v3 routes and the header-auth request helper (the token
   is added per request, so the meta probe goes out without it).
 - `api/v2board/traffic.go`: v1 push (unchanged), v3 batching, spool drain,
@@ -156,10 +168,9 @@ auto mode neither reloads the node nor resends the user list.
 - `common/spool`: the disk spool (stdlib only).
 - `node/user.go`: `pushUserTraffic` asks `panel.Undelivered(err, traffic)`
   what goes back into the counters. On v1/v2 that is the old
-  `RequestNotDelivered` rule; on v3 only traffic that could not be written to
-  disk. With no new traffic it calls `RetryPendingTraffic`. `Controller.Start`
-  also calls it once at start (in the background), so batches left by the last
-  run go out right away.
+  `RequestNotDelivered` rule; on v3 only what the spool did not take. With no
+  new traffic it calls `RetryPendingTraffic`; `Controller.Start` calls it once
+  too, so batches left by the last run go out right away.
 
 ### The spool
 
@@ -171,75 +182,73 @@ auto mode neither reloads the node nor resends the user list.
 ```
 
 - `SpoolDir` (top level) defaults to `spool` next to the config file
-  (`/etc/v2node/spool` for the standard install; inside the Docker volume for
-  the image). The node folder is the panel's host (lower case, plus any path)
-  and the node id, e.g. `panel.example.com-12`; the scheme is left out so an
-  http to https move keeps the folder. The folder is created the first time
-  v3 is used; a v1/v2 node gets no new files.
-- A batch file is JSON: `format` (1), `batch_id`, `generated_at`, the panel
-  and node id (for whoever reads a dead letter; not sent), and `traffic`
-  (`user_id`, `u`, `d`). It is written to a temporary file, fsynced, renamed,
-  and the folder fsynced; it is never changed afterwards. Directories are
-  0700, files 0600.
+  (`/etc/v2node/spool` for the standard install). In Docker, `/etc/v2node` must
+  be a volume, or recreating the container loses what waits. The node folder is
+  the panel's host and the node id; the scheme is left out so an http to https
+  move keeps the folder. It is created the first time v3 is used.
+- A batch file is JSON, written to a temporary file, fsynced, renamed, and the
+  folder fsynced; it is never changed afterwards. Folders are 0700 (tightened
+  when they exist with more), files 0600.
 - Batch ids are random version 4 UUIDs. More than 10,000 users in one report
   (the panel's default limit) are cut into several batches.
-- Batches go out oldest first. A batch that is not confirmed ends the round;
-  a round stops after 30 seconds (or half of the task's remaining time), so a
-  backlog never makes the report task time out.
+- Batches go out oldest first, one after the other. One that is not confirmed
+  ends the round, so the panel only ever has to remember a node's last few ids.
+  A round stops after 30 seconds (or half of the task's remaining time).
+- **The disk does not take a batch** (full, read-only, no permission): it stays
+  in memory with its id and is sent from there. Every round tries the disk
+  again. At most 2000 batches; beyond that the traffic goes back into the
+  counters. What is still only in memory when v2node stops is logged as lost.
+- **A batch file cannot be read**: only a file that is readable and does not hold
+  a batch goes to `dead-letter/`. Too many open files or an I/O error leaves it
+  pending.
+- **Age**: batches older than 7 days are set aside, but only after this process
+  has tried for an hour. A server that was off for ten days sends what it has,
+  and a clock that is wrong at boot throws nothing away. The age of a batch cut
+  by this process comes from the monotonic clock, so an NTP step does not change
+  it.
+- **Size**: over `SpoolMaxMB` (default 256 MB) the oldest are set aside.
+- Setting aside is logged at error level with `TRAFFIC NOT COUNTED`, the batch id
+  and its totals. Nothing is ever deleted from `dead-letter/` by v2node. A dead
+  letter may be moved back into `pending/` within 30 days of its date: the
+  panel still knows whether it had it.
 - On start, temporary files are removed (never sent, so never counted) and an
   interrupted split is finished or undone.
-- Batches older than 7 days are moved to `dead-letter/` (the panel forgets
-  batch ids after 30 days and would count a later resend again), then the
-  oldest batches while `pending/` is over `SpoolMaxMB` (default 256 MB). Each
-  move is logged at error level with `TRAFFIC NOT COUNTED`, the batch id and
-  its totals. Nothing is ever deleted from `dead-letter/` by v2node.
-- If a batch cannot be written (disk full, permissions), the traffic goes back
-  into the counters and the next report tries again.
 - Folders under `SpoolDir` that still hold batches but match no configured
-  node (ApiHost or NodeID changed) are logged at start. Nothing sends from
-  them; move their `pending/` files into the right node's `pending/` if they
-  belong to the same panel node.
-- One process per spool folder: two v2node processes sharing a `SpoolDir`
-  would send the same batches (harmless on v3, wasteful).
+  node (ApiHost or NodeID changed) are logged at start.
+- Two v2node processes on one folder send the same batches; the panel counts
+  them once.
 
 ### Panel answers to `POST /api/v3/node/traffic`
 
+A batch leaves the spool only on an answer that is certainly the panel's own.
+
 | Answer | Action |
 |---|---|
-| 200 `accepted`, 202 `deferred`, 200 `duplicate` (any 2xx) | delete the batch |
-| 409 `batch_conflict`, 422 | move to `dead-letter/`, log at error level; never resent |
-| 413 | split in two with ids `<id>-1` and `<id>-2` (deterministic, so a split redone after a crash produces duplicates, not double counts), send the halves next |
-| 400, 401, 404 `node_not_found`, any other unexpected status | keep, retry every 5 minutes, log at error level |
-| 404 without a v3 body | auto: recheck meta, retry in a minute; forced v3: as 400 |
+| 200 whose body names this `batch_id` with `accepted` or `duplicate` | delete the batch |
+| any other 2xx (a login page, a proxy, half a body) | keep, resend as after a timeout |
+| 409, 422 with a v3 error code | `dead-letter/`, log at error level; never resent |
+| 413 | split in two with ids `<id>-1` and `<id>-2`, send the halves next. The panel answers `duplicate` to a half whose whole batch it has |
+| 400, 401, 404 `node_not_found`, 409 or 422 without a v3 code, any other status | keep, retry every 5 minutes, log at error level |
+| 404 without a v3 body | the route is gone: keep, look at meta again, retry in minutes |
 | timeout, reset connection, 408, 429, 5xx | keep, resend the same batch: 2 s, 4 s, 8 s ... capped at 5 minutes, plus or minus 25% jitter, at least `Retry-After` (up to an hour) |
 
 POSTs are never retried automatically by the HTTP client on either API: on v3
 it would be safe, but the spool already resends, and an automatic retry would
 double how long a report can hang on a panel that does not answer.
 
-When auto mode falls back to v1/v2, batches already on disk stay there (they
-are not sent through v1/v2), are still dead-lettered after 7 days, and are
-logged once an hour; they go out when the panel offers v3 again. New traffic
-goes through v1/v2 meanwhile.
+### What it cannot save
+
+Traffic counted since the last report (at most one push interval, 60 s) is only
+in memory. SIGTERM, a reload and a reboot write it to the spool; `kill -9`, a
+kernel panic or a power cut lose it, as on v1/v2.
 
 ### Tests
 
-- `common/spool`: write, list, load, remove; ordering; crash leftovers;
-  interrupted split; dead-letter and reason file; 7-day and size limits;
-  restart; orphan folders; concurrent writes.
-- `api/v2board`: v3 headers and no token in any URL; conditional reads and
-  msgpack on v3; the answer table above, end to end through the spool
-  (including a dropped connection after the panel read the batch); 413
-  splitting; expiry; size cap; spool write failure; backoff; no automatic POST
-  retry. Detection: meta offers v3, 404, no feature, HTML, 5xx (retry in a
-  minute), hourly recheck, forced modes never read meta, v3 routes vanishing
-  (fallback and repeat on v1/v2), `node_not_found` not treated as a missing
-  API, spooled batches never sent through v1/v2 and sent once v3 returns.
-- `node`: a timeout after sending is resent with the same batch id on v3, and
-  dropped on v1/v2 as before; an error status is kept on v1/v2; a batch left
-  by a previous run is sent by the next.
-- `conf`: `ApiVersion` parsing, `SpoolDir` resolution, `SpoolMaxMB`.
-- `test/e2e/run.sh`: a second mock panel with the v3 node API (node 3).
-  Checks detection, no v1 request and no refused request on that node, a 503
-  then a lost answer (resent with the same id, counted once), the v3 online
-  report body, batches kept on disk across SIGTERM and sent by the next start.
+- `common/spool`, `api/v2board`, `node`, `conf`: unit tests for every rule above,
+  against a fake panel that can lose answers, cut them off, answer with
+  somebody else's page, drop routes or stop.
+- `test/e2e/run.sh`: a second mock panel in v3 mode (node 3). Not run in CI
+  (needs v2node and xray binaries).
+- Against the real panel code (v2board and the overlay, MariaDB, Redis, Horizon)
+  with real traffic: `docs/node-api-v3.md` in `relaylinx-panel`, "What was
+  proven".

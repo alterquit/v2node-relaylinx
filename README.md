@@ -23,7 +23,8 @@ wget -N https://raw.githubusercontent.com/alterquit/v2node-relaylinx/main/script
 面板装有 Relaylinx 扩展（`relaylinx-panel`）时，v2node 会自动改用 v3 节点 API：
 
 - 节点密钥放在 `Authorization: Bearer` 请求头里，不再出现在 URL 中（v1/v2 用 `?token=`，会进访问日志）。
-- 流量按批次上报，每批带随机 `batch_id`，**先写入本地磁盘再发送**，面板确认后才删除。超时、连接中断、5xx 等无法确定面板是否收到的情况，用同一个 `batch_id` 重发，面板只计一次。v1/v2 遇到这种情况只能丢弃这批流量（避免重复计费）。
+- 流量按批次上报，每批带随机 `batch_id`，**先写入本地磁盘再发送**，只有面板明确确认了这一批才删除。超时、连接中断、5xx、被代理替换的响应等无法确定面板是否收到的情况，用同一个 `batch_id` 重发，面板只计一次。v1/v2 遇到这种情况只能丢弃这批流量（避免重复计费）。
+- 磁盘写满时批次保留在内存中继续发送，不影响计费；释放空间前不要重启 v2node。
 - 未被接受的批次在磁盘上最多保留 7 天，之后移入 `dead-letter/` 并以错误级别记录日志（`TRAFFIC NOT COUNTED`），不会被静默丢弃。
 - 在线 IP 上报改为 `POST /api/v3/node/alive`。
 
@@ -46,15 +47,17 @@ wget -N https://raw.githubusercontent.com/alterquit/v2node-relaylinx/main/script
 
 | 配置 | 默认值 | 说明 |
 |---|---|---|
-| `ApiVersion`（每个节点） | `auto` | `auto`：读取面板的 `/api/v3/meta`，`features` 含 `node-v3` 时用 v3，否则用 v1/v2；每小时复查一次，v3 接口返回 404 时立即复查，面板不再提供 v3 时自动退回 v1/v2。`v1`：始终用 v1/v2 接口（与以前完全一样，不读取 meta）。`v3`：始终用 v3。 |
+| `ApiVersion`（每个节点） | `auto` | `auto`：读取面板的 `/api/v3/meta`，`features` 含 `node-v3` 时并且带密钥的 v3 请求确实可用时用 v3，否则用 v1/v2；每小时复查一次。v3 出错而 v1/v2 正常时，请求立即改走 v1/v2，连续 3 次后退回 v1/v2，10 分钟后再试。`v1`：始终用 v1/v2 接口（不读取 meta）。`v3`：始终用 v3。 |
 | `SpoolDir` | 配置文件同目录下的 `spool` | 流量批次目录，相对路径以配置文件所在目录为准。每个节点一个子目录：`<SpoolDir>/<面板域名>-<NodeID>/pending/`（待发送）和 `dead-letter/`（已放弃，附 `.reason` 说明）。只在第一次使用 v3 时创建。 |
 | `SpoolMaxMB` | `256` | 每个节点 `pending/` 的大小上限，超出时最旧的批次移入 `dead-letter/`。 |
 
 注意：
 
-- 退回 v1/v2 期间，已写入磁盘的 v3 批次不会通过 v1/v2 发送（批次号在 v1 中没有意义），会保留在磁盘上并每小时提示一次，面板重新提供 v3 后再发送。
-- `dead-letter/` 不会被自动清理，里面的流量面板没有计入，需要人工处理。
-- 修改了 `ApiHost` 或 `NodeID` 后，旧目录里的批次不会再被发送，启动时会提示；如果是同一个面板节点，把旧目录 `pending/` 里的文件移到新目录的 `pending/` 下即可（超过 7 天的不要再发）。
+- 退回 v1/v2 期间（包括设置 `"ApiVersion": "v1"`），已写入磁盘的 v3 批次不会通过 v1/v2 发送（v1 没有批次号，重发会重复计费），仍然每 5 分钟尝试发往 v3 流量接口。面板设置 `RELAYLINX_NODE_API=drain` 时会接收这些批次。
+- 降级到 v0.5.0 或更早版本之前，先设置 `"ApiVersion": "v1"` 并等 `pending/` 清空：旧版本不会读取这个目录。
+- 卸载会删除整个 `/etc/v2node`，包括未发送的批次。Docker 部署必须把 `/etc/v2node` 挂载为卷。
+- `dead-letter/` 不会被自动清理，里面的流量面板没有计入。排除原因后，30 天内可以把 `.json` 文件移回 `pending/` 重新发送。
+- 修改了 `ApiHost` 或 `NodeID` 后，旧目录里的批次不会再被发送，启动时会提示；如果是同一个面板节点，把旧目录 `pending/` 里的文件移到新目录的 `pending/` 下即可（超过 30 天的不要再发，面板可能已经忘记批次号）。
 
 如何确认在用 v3：
 
