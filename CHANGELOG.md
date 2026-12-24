@@ -26,6 +26,11 @@ without moving a node to v3, set `"ApiVersion": "v1"` first.
   others from starting. It joins by itself once it works. v2node exits only when no node can run.
 - **Traffic of connections that stay open across a reload was not counted** from the reload on. It is now, and
   removing a user ends those connections too.
+- v1/v2: a 502 or 504 from a proxy, or an error page, no longer counts as "the panel did not get it": it may
+  have, and sending the report again billed customers twice. Such a report is dropped, and the next ones wait
+  until the panel answers again, so an outage costs one report per node.
+- A batch moved back from `dead-letter/` is sent at least once, whatever its age and without a restart.
+- An empty `{}` in a node's transport settings, which the panel sends as `[]`, is accepted.
 - Two entries for the same node in the config file are refused with a clear message.
 - The node token could still show in a log line when it held characters that are escaped in a URL.
 - Error pages from a proxy are logged as one short line.

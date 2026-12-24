@@ -12,8 +12,12 @@ node API, and to the Relaylinx overlay's v3 node API when `/api/v3/meta` lists
 
 ## Rules
 
-- Never lose or double count traffic: on v1/v2 a batch is resent only when the
-  panel certainly did not apply it; on v3 every batch has an id and stays in the
+- Never lose or double count traffic. On v1/v2 a batch is resent only when the
+  panel certainly did not apply it: no connection, a refusal below 500, or a
+  500/503 with the panel's own JSON error. A timeout, a proxy's 502/504 or an
+  error page leaves it open, and then the traffic is dropped: when in doubt lose
+  a minute of traffic, never bill a customer twice. The next report waits until
+  the panel answers a read, so an outage costs one report. On v3 every batch has an id and stays in the
   disk spool until the panel's answer names that batch. A slice of traffic goes
   either into a v3 batch or into a v1 push, and a v3 batch never goes through
   v1. Never add automatic retries of POSTs.

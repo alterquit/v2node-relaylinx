@@ -41,10 +41,11 @@ const (
 	leftoverWarnEvery = time.Hour
 	// diskWarnEvery is how often a disk that does not take batches is logged.
 	diskWarnEvery = 10 * time.Minute
-	// expireAfter is how long this process tries to send a batch before it may
-	// set it aside for its age: a node that was switched off for more than a
-	// week sends what it still has, and a clock that is wrong at boot does not
-	// throw good batches away.
+	// expireAfter is how long a batch waits here before it may be set aside
+	// for its age, and it is sent at least once: a node that was switched off
+	// for more than a week sends what it still has, a batch somebody moved
+	// back from the dead-letter folder gets its chance, and a clock that is
+	// wrong at boot does not throw good batches away.
 	expireAfter = time.Hour
 	// trafficStuckAfter is how long the panel may refuse v3 traffic while it
 	// answers everything else before auto mode reports new traffic on v1/v2.
@@ -62,12 +63,19 @@ type trafficState struct {
 	nextTry  time.Time
 	lastWarn time.Time
 	diskWarn time.Time
-	// cut is when this process cut a batch, with Go's monotonic clock, so
-	// setting the system clock does not change the batch's age.
-	cut map[string]time.Time
+	// waiting is what this process knows about the batches in the spool.
+	waiting map[string]*batchNote
 	// refusedSince is when the panel began to answer v3 traffic with anything
 	// but success. Zero after a success; no answer at all does not count.
 	refusedSince time.Time
+}
+
+// batchNote is what this process knows about a waiting batch. The times come
+// from Go's monotonic clock, so setting the system clock does not change them.
+type batchNote struct {
+	cut   time.Time // when this process cut it; zero for one from elsewhere
+	seen  time.Time // when this process first saw it in the spool
+	tried bool      // sent at least once since
 }
 
 // ReportUserTraffic hands traffic drained from the counters to the panel.
@@ -114,7 +122,20 @@ func (c *Client) trafficRefusedSince() time.Time {
 	return c.traffic.refusedSince
 }
 
+// reportTrafficV1 makes one POST. After a failure that leaves open whether the
+// panel applied it, that traffic is given up (RequestNotDelivered). So that an
+// outage costs one report and not one a minute, the next report waits until
+// the panel answers a read again; until then the traffic stays in the counters.
 func (c *Client) reportTrafficV1(ctx context.Context, userTraffic []UserTraffic) error {
+	if c.v1Doubt.Load() && !c.v1Answers(ctx) {
+		return errNotSent
+	}
+	err := c.pushV1(ctx, userTraffic)
+	c.v1Doubt.Store(err != nil && !RequestNotDelivered(err))
+	return err
+}
+
+func (c *Client) pushV1(ctx context.Context, userTraffic []UserTraffic) error {
 	data := make(map[int][]int64, len(userTraffic))
 	for i := range userTraffic {
 		data[userTraffic[i].UID] = []int64{userTraffic[i].Upload, userTraffic[i].Download}
@@ -171,6 +192,9 @@ func (c *Client) reportTrafficV3(ctx context.Context, userTraffic []UserTraffic)
 		return &SpoolError{Err: err, Unsaved: userTraffic}
 	}
 	for i := range batches {
+		c.traffic.mu.Lock()
+		c.traffic.note(batches[i].ID, c.now()).cut = c.now()
+		c.traffic.mu.Unlock()
 		_, err := sp.Add(batches[i])
 		if errors.Is(err, spool.ErrInMemory) {
 			c.warnDisk(sp, err)
@@ -178,12 +202,6 @@ func (c *Client) reportTrafficV3(ctx context.Context, userTraffic []UserTraffic)
 			c.logger().WithError(err).Errorf("Could not keep a traffic batch for %s; the traffic goes back into the counters for the next report", sp.Dir())
 			return &SpoolError{Err: err, Unsaved: batchTraffic(batches[i:])}
 		}
-		c.traffic.mu.Lock()
-		if c.traffic.cut == nil {
-			c.traffic.cut = map[string]time.Time{}
-		}
-		c.traffic.cut[batches[i].ID] = c.now()
-		c.traffic.mu.Unlock()
 	}
 	c.drainSpool(ctx, sp)
 	return nil
@@ -314,11 +332,13 @@ func (c *Client) drainSpool(ctx context.Context, sp *spool.Spool) {
 	if err := sp.Persist(); err != nil {
 		c.warnDisk(sp, err)
 	}
+	listed := c.now()
 	items, err := sp.List()
 	if err != nil {
 		c.logger().WithError(err).Error("Read traffic spool failed")
 		return
 	}
+	c.noteWaiting(items, listed)
 	items = c.setAside(sp, items)
 	if len(items) == 0 {
 		// Nothing is waiting, so nothing is stuck (any more).
@@ -434,18 +454,49 @@ func (c *Client) setAside(sp *spool.Spool, items []spool.Item) []spool.Item {
 	return keep
 }
 
-// batchAge is how long ago a batch was cut; 0 for one from an earlier run
-// until this process has had expireAfter to send it.
-func (c *Client) batchAge(it spool.Item) time.Duration {
-	now := c.now()
-	c.traffic.mu.Lock()
-	cut, here := c.traffic.cut[it.ID]
-	c.traffic.mu.Unlock()
-	if here {
-		return now.Sub(cut)
+// note returns the notes on a batch, new ones if need be. t.mu is held.
+func (t *trafficState) note(id string, now time.Time) *batchNote {
+	n := t.waiting[id]
+	if n == nil {
+		n = &batchNote{seen: now}
+		if t.waiting == nil {
+			t.waiting = map[string]*batchNote{}
+		}
+		t.waiting[id] = n
 	}
-	if now.Sub(c.started) < expireAfter {
+	return n
+}
+
+// noteWaiting starts notes for the batches found in the spool at the given
+// time and drops those of batches that left it, so a batch that comes back
+// starts anew.
+func (c *Client) noteWaiting(items []spool.Item, at time.Time) {
+	c.traffic.mu.Lock()
+	defer c.traffic.mu.Unlock()
+	here := make(map[string]bool, len(items))
+	for _, it := range items {
+		here[it.ID] = true
+		c.traffic.note(it.ID, at)
+	}
+	for id, n := range c.traffic.waiting {
+		if !here[id] && n.seen.Before(at) {
+			delete(c.traffic.waiting, id)
+		}
+	}
+}
+
+// batchAge is how long ago a batch was cut; 0 for one that has not had its
+// chance to be sent yet (see expireAfter).
+func (c *Client) batchAge(it spool.Item) time.Duration {
+	c.traffic.mu.Lock()
+	defer c.traffic.mu.Unlock()
+	now := c.now()
+	n := c.traffic.waiting[it.ID]
+	if n == nil || !n.tried || now.Sub(n.seen) < expireAfter {
 		return 0
+	}
+	if !n.cut.IsZero() {
+		return now.Sub(n.cut)
 	}
 	return now.Sub(it.Created)
 }
@@ -461,6 +512,9 @@ func (c *Client) deadLetter(sp *spool.Spool, it spool.Item, b *spool.Batch, reas
 		c.logger().WithError(err).Errorf("Could not move traffic batch %s to the dead-letter folder; it stays pending", it.ID)
 		return
 	}
+	c.traffic.mu.Lock()
+	delete(c.traffic.waiting, it.ID)
+	c.traffic.mu.Unlock()
 	if dst == "" {
 		return
 	}
@@ -520,6 +574,9 @@ func (c *Client) sendBatch(ctx context.Context, b *spool.Batch) sendResult {
 	r, err := c.v3req(ctx).
 		SetBody(trafficBody{BatchID: b.ID, GeneratedAt: b.GeneratedAt, Traffic: b.Traffic}).
 		Post(pathV3Traffic)
+	c.traffic.mu.Lock()
+	c.traffic.note(b.ID, c.now()).tried = true
+	c.traffic.mu.Unlock()
 	if err != nil {
 		return sendResult{outcome: outcomeRetry, err: c.redact(err)}
 	}
@@ -534,9 +591,6 @@ func (c *Client) sendBatch(ctx context.Context, b *spool.Batch) sendResult {
 		if c.traffic.refusedSince.IsZero() {
 			c.traffic.refusedSince = c.now()
 		}
-	}
-	if res.outcome == outcomeDone || res.outcome == outcomeReject {
-		delete(c.traffic.cut, b.ID)
 	}
 	return res
 }

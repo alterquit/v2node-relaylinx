@@ -83,6 +83,9 @@ func newSlowPanel(t *testing.T, delay time.Duration, pushStatus int) *slowPanel 
 			return
 		}
 		sp.mu.Unlock()
+		if sp.pushStatus >= 400 {
+			answer = `{"message":"server error"}` // as v2board's abort() answers
+		}
 		if first && sp.delay > 0 {
 			time.Sleep(sp.delay)
 		}

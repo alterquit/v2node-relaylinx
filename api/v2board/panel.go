@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -51,7 +52,9 @@ type Client struct {
 
 	detect  detectState
 	traffic trafficState
-	started time.Time
+	// v1Doubt is set when the panel, or the way to it, failed on v1/v2 in a
+	// way that leaves open what it did: see reportTrafficV1.
+	v1Doubt atomic.Bool
 
 	now    func() time.Time
 	jitter func(time.Duration) time.Duration
@@ -75,7 +78,6 @@ func New(c *conf.NodeConfig) (*Client, error) {
 		UserList: &UserListBody{},
 		AliveMap: &AliveMap{},
 		now:      time.Now,
-		started:  time.Now(),
 		jitter:   defaultJitter,
 	}
 	p.traffic.dir = c.SpoolDir
@@ -222,6 +224,9 @@ type StatusError struct {
 	// ErrCode is the v3 error code ({"error": {"code": ...}}), if the body
 	// had one. A v3 route that answers 404 without it does not exist.
 	ErrCode string
+	// Own is set when the body is an error the panel itself wrote (v2board's
+	// {"message": ...}, v3's error code), not the page of a proxy.
+	Own bool
 }
 
 func (e *StatusError) Error() string {
@@ -251,7 +256,12 @@ func (c *Client) statusError(path string, code int, raw []byte) *StatusError {
 	if len(body) > 200 {
 		body = body[:200] + "..."
 	}
-	return &StatusError{Path: path, Code: code, Body: c.redactString(body), ErrCode: v3ErrorCode(raw)}
+	e := &StatusError{Path: path, Code: code, Body: c.redactString(body), ErrCode: v3ErrorCode(raw)}
+	var own struct {
+		Message *string `json:"message"`
+	}
+	e.Own = e.ErrCode != "" || json.Unmarshal(raw, &own) == nil && own.Message != nil
+	return e
 }
 
 // v3ErrorCode returns error.code from a v3 error body, or "".
@@ -267,18 +277,32 @@ func v3ErrorCode(body []byte) string {
 	return env.Error.Code
 }
 
+// errNotSent means a v1/v2 traffic report was held back: see reportTrafficV1.
+var errNotSent = errors.New("the panel does not answer, so the report was not sent")
+
 // RequestNotDelivered reports whether err means the panel certainly did not
-// process the request: it answered with an error status, or the connection
-// could not be established. For other failures (for example a timeout after
-// the request was sent) the panel may already have applied it. This is the
-// v1/v2 rule; v3 traffic does not need it (see Undelivered).
+// apply the request. This is the v1/v2 rule for traffic, which has no batch
+// ids; v3 traffic does not need it (see Undelivered).
+//
+// Certain: no connection was made; the request was refused (below 500); or the
+// panel's own code says it failed. Not certain: a timeout or reset after the
+// request was sent, and an error that something in front of the panel wrote. A
+// proxy answers 502 or 504 also when the panel took the report and only its
+// answer got lost, and a 500 or 503 page without the panel's JSON may come
+// from a proxy or a PHP process that died halfway.
+//
+// When it is not certain, the traffic is dropped rather than sent again: the
+// owner would rather lose a minute of traffic than bill a customer twice.
 func RequestNotDelivered(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, errNotSent) {
+		return true
+	}
 	var se *StatusError
 	if errors.As(err, &se) {
-		return true
+		return se.Code < 500 || se.Own && (se.Code == http.StatusInternalServerError || se.Code == http.StatusServiceUnavailable)
 	}
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {

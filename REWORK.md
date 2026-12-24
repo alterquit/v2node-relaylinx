@@ -29,7 +29,7 @@ What this changes in practice:
 
 | Problem (before) | Fix |
 |---|---|
-| Traffic report ignored the HTTP status: a 5xx from the panel was logged as success and the traffic was lost. Counters were also zeroed before sending, so any failed report lost it. | Status checked; counters drained with an atomic swap; a batch is kept and resent when the panel certainly did not apply it (error status, connection failure). Verified end to end: 2 forced 500s, then all 25.3 MB reported. The original binary reported 0 bytes in the same test. |
+| Traffic report ignored the HTTP status: a 5xx from the panel was logged as success and the traffic was lost. Counters were also zeroed before sending, so any failed report lost it. | Status checked; counters drained with an atomic swap; a batch is kept and resent when the panel certainly did not apply it (no connection, a refusal below 500, a 500 or 503 with the panel's own JSON error). Since v0.6.0 a 502, a 504 or an error page counts as "unknown": a proxy sends them also when the panel took the report and its answer got lost. That report is dropped, and the next one waits in the counters until the panel answers a read, so an outage costs one report. Verified end to end: 2 forced 500s, then all 25.3 MB reported. The original binary reported 0 bytes in the same test. |
 | Every reload and every restart (SIGTERM) discarded up to one push interval of traffic for all users. | Controllers flush traffic on close; SIGTERM shuts down cleanly. |
 | Traffic counted since the last push for a deleted user was dropped. | Carried over and reported on the next push. |
 | `Load()` then `Store(0)` on counters lost bytes counted in between; two first connections on an inbound could each create a counter and lose one. | `Swap(0)` and `LoadOrStore`. |
@@ -226,16 +226,19 @@ auto mode neither reloads the node nor resends the user list.
 - **A batch file cannot be read**: only a file that is readable and does not hold
   a batch goes to `dead-letter/`. Too many open files or an I/O error leaves it
   pending.
-- **Age**: batches older than 7 days are set aside, but only after this process
-  has tried for an hour. A server that was off for ten days sends what it has,
-  and a clock that is wrong at boot throws nothing away. The age of a batch cut
-  by this process comes from the monotonic clock, so an NTP step does not change
-  it.
+- **Age**: batches older than 7 days are set aside, but only once this process
+  has had the batch for an hour and has sent it at least once. A server that was
+  off for ten days sends what it has, a batch moved back from `dead-letter/` gets
+  its chance without a restart, and a clock that is wrong at boot throws nothing
+  away. The age of a batch cut by this process comes from the monotonic clock,
+  so an NTP step does not change it.
 - **Size**: over `SpoolMaxMB` (default 256 MB) the oldest are set aside.
 - Setting aside is logged at error level with `TRAFFIC NOT COUNTED`, the batch id
   and its totals. Nothing is ever deleted from `dead-letter/` by v2node. A dead
-  letter may be moved back into `pending/` within 30 days of its date: the
-  panel still knows whether it had it.
+  letter may be moved back into `pending/` within 30 days of its date (fewer if
+  the panel's `RELAYLINX_NODE_RETENTION_DAYS` is lower, 21 at least): the panel
+  still knows whether it had it. The same holds for moving batches between node
+  folders.
 - On start, temporary files are removed (never sent, so never counted) and an
   interrupted split is finished or undone.
 - Folders under `SpoolDir` that still hold batches but match no configured

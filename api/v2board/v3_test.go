@@ -481,7 +481,10 @@ func TestV3ClockStepDoesNotExpireBatches(t *testing.T) {
 	c := newV3TestClient(t, "http://127.0.0.1:1", conf.APIVersionV3)
 	advance(c, 2*time.Hour)
 	wrong := c.now().Add(-60 * 24 * time.Hour) // the file name says two months ago
-	c.traffic.cut = map[string]time.Time{"cut-here-0123456789": c.now().Add(-time.Minute)}
+	c.traffic.waiting = map[string]*batchNote{
+		"cut-here-0123456789": {cut: c.now().Add(-time.Minute), seen: c.now().Add(-2 * time.Hour), tried: true},
+		"from-an-earlier-run": {seen: c.now().Add(-2 * time.Hour), tried: true},
+	}
 	if age := c.batchAge(spool.Item{ID: "cut-here-0123456789", Created: wrong}); age != time.Minute {
 		t.Fatalf("age %v, want a minute", age)
 	}
@@ -490,10 +493,61 @@ func TestV3ClockStepDoesNotExpireBatches(t *testing.T) {
 	}
 }
 
+// A batch that was set aside for its age and moved back by hand is sent again,
+// also by a process that has run for long: the panel still knows its id.
+func TestV3BatchMovedBackIsTried(t *testing.T) {
+	fp := newFakePanel(t)
+	fp.set(func(fp *fakePanel) { fp.statuses = []int{503} })
+	c := newV3TestClient(t, fp.URL, conf.APIVersionV3)
+	ctx := context.Background()
+	if err := c.ReportUserTraffic(ctx, []UserTraffic{{UID: 1, Upload: 1, Download: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	advance(c, 8*24*time.Hour)
+	c.RetryPendingTraffic(ctx)
+	_, dead := spoolFiles(t, c)
+	if len(dead) != 1 {
+		t.Fatalf("want it set aside after a week, got %v", dead)
+	}
+	moveBack := func() {
+		t.Helper()
+		if err := os.Rename(filepath.Join(c.traffic.dir, "dead-letter", dead[0]), filepath.Join(c.traffic.dir, "pending", dead[0])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Moved back while the panel still refuses: tried, and kept for an hour.
+	advance(c, 10*24*time.Hour)
+	fp.set(func(fp *fakePanel) { fp.statuses = []int{503} })
+	moveBack()
+	posts := fp.count(pathV3Traffic)
+	c.RetryPendingTraffic(ctx)
+	if left, _ := spoolFiles(t, c); len(left) != 1 || fp.count(pathV3Traffic) != posts+1 {
+		t.Fatalf("not tried, or not kept: %v", left)
+	}
+	fp.set(func(fp *fakePanel) { fp.statuses = []int{503} })
+	advance(c, expireAfter+time.Minute)
+	c.RetryPendingTraffic(ctx)
+	if _, dead := spoolFiles(t, c); len(dead) != 1 || fp.count(pathV3Traffic) != posts+1 {
+		t.Fatalf("want it set aside again: %v", dead)
+	}
+	// And again once the panel works.
+	fp.set(func(fp *fakePanel) { fp.statuses = nil })
+	moveBack()
+	c.RetryPendingTraffic(ctx)
+	left, dead := spoolFiles(t, c)
+	_, batches, _ := fp.snapshot()
+	if len(left) != 0 || len(dead) != 0 || batches[len(batches)-1].BatchID != batches[0].BatchID {
+		t.Fatalf("not accepted: pending %v dead %v", left, dead)
+	}
+}
+
 func TestUndelivered(t *testing.T) {
 	traffic := []UserTraffic{{UID: 1, Upload: 1, Download: 2}}
-	if got := Undelivered(&StatusError{Code: 502}, traffic); len(got) != 1 {
-		t.Fatal("v1: an error status means not delivered")
+	if got := Undelivered(&StatusError{Code: 500, Own: true}, traffic); len(got) != 1 {
+		t.Fatal("v1: the panel's own error means not delivered")
+	}
+	if got := Undelivered(&StatusError{Code: 502}, traffic); got != nil {
+		t.Fatal("v1: a proxy's error says nothing about the panel")
 	}
 	if got := Undelivered(context.DeadlineExceeded, traffic); got != nil {
 		t.Fatal("v1: an ambiguous failure must not be resent")

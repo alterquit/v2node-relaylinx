@@ -25,7 +25,7 @@ wget -N https://raw.githubusercontent.com/alterquit/v2node-relaylinx/main/script
 - 节点密钥放在 `Authorization: Bearer` 请求头里，不再出现在 URL 中（v1/v2 用 `?token=`，会进访问日志）。
 - 流量按批次上报，每批带随机 `batch_id`，**先写入本地磁盘再发送**，只有面板明确确认了这一批才删除。超时、连接中断、5xx、被代理替换的响应等无法确定面板是否收到的情况，用同一个 `batch_id` 重发，面板只计一次。v1/v2 遇到这种情况只能丢弃这批流量（避免重复计费）。
 - 磁盘写满时批次保留在内存中继续发送，不影响计费；释放空间前不要重启 v2node。
-- 未被接受的批次在磁盘上最多保留 7 天，之后移入 `dead-letter/` 并以错误级别记录日志（`TRAFFIC NOT COUNTED`），不会被静默丢弃。
+- 未被接受的批次在磁盘上保留 7 天（且至少发送过一次），之后移入 `dead-letter/` 并以错误级别记录日志（`TRAFFIC NOT COUNTED`），不会被静默丢弃。
 - 在线 IP 上报改为 `POST /api/v3/node/alive`。
 
 配置项（均可省略）：
@@ -56,8 +56,8 @@ wget -N https://raw.githubusercontent.com/alterquit/v2node-relaylinx/main/script
 - 退回 v1/v2 期间（包括设置 `"ApiVersion": "v1"`），已写入磁盘的 v3 批次不会通过 v1/v2 发送（v1 没有批次号，重发会重复计费），仍然每 5 分钟尝试发往 v3 流量接口。面板设置 `RELAYLINX_NODE_API=drain` 时会接收这些批次。
 - 降级到 v0.5.0 或更早版本之前，先设置 `"ApiVersion": "v1"` 并等 `pending/` 清空：旧版本不会读取这个目录。
 - 卸载会删除整个 `/etc/v2node`，包括未发送的批次。Docker 部署必须把 `/etc/v2node` 挂载为卷。
-- `dead-letter/` 不会被自动清理，里面的流量面板没有计入。排除原因后，30 天内可以把 `.json` 文件移回 `pending/` 重新发送。
-- 修改了 `ApiHost` 或 `NodeID` 后，旧目录里的批次不会再被发送，启动时会提示；如果是同一个面板节点，把旧目录 `pending/` 里的文件移到新目录的 `pending/` 下即可（超过 30 天的不要再发，面板可能已经忘记批次号）。
+- `dead-letter/` 不会被自动清理，里面的流量面板没有计入。排除原因后，30 天内（面板的 `RELAYLINX_NODE_RETENTION_DAYS` 更小时以它为准）可以把 `.json` 文件移回 `pending/`，无需重启，无论批次多旧都会至少重发一次。
+- 修改了 `ApiHost` 或 `NodeID` 后，旧目录里的批次不会再被发送，启动时会提示；如果是同一个面板节点，把旧目录 `pending/` 里的文件移到新目录的 `pending/` 下即可（同样以 30 天或面板的 `RELAYLINX_NODE_RETENTION_DAYS` 为限，更旧的不要再发，面板可能已经忘记批次号）。
 
 如何确认在用 v3：
 

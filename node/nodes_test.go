@@ -54,7 +54,8 @@ func newFormPanel(t *testing.T) *formPanel {
 			io.WriteString(w, `{"alive":{}}`)
 		case "/api/v1/server/UniProxy/push":
 			if fp.pushFail {
-				http.Error(w, "server error", http.StatusInternalServerError)
+				w.WriteHeader(http.StatusInternalServerError)
+				io.WriteString(w, `{"message":"server error"}`)
 				return
 			}
 			var data map[string][2]int64

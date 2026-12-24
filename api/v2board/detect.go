@@ -206,7 +206,11 @@ func (c *Client) leaveV3(why string) {
 // would only wait for the same timeout again.
 func callAPI[T any](ctx context.Context, c *Client, call func(v3 bool) (T, error)) (T, error) {
 	if !c.useV3(ctx) {
-		return call(false)
+		out, err := call(false)
+		if err != nil && !RequestNotDelivered(err) && !badConfig(err) {
+			c.v1Doubt.Store(true)
+		}
+		return out, err
 	}
 	out, err := call(true)
 	if err == nil {
@@ -242,6 +246,11 @@ func callAPI[T any](ctx context.Context, c *Client, call func(v3 bool) (T, error
 func answered(err error) bool {
 	var ue *url.Error
 	return !errors.As(err, &ue) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+}
+
+func badConfig(err error) bool {
+	var ce *ConfigError
+	return errors.As(err, &ce)
 }
 
 func nodeNotFound(err error) bool {

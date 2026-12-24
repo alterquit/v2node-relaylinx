@@ -87,8 +87,8 @@ func TestReportTrafficStatusChecked(t *testing.T) {
 	if !errors.As(err, &se) || se.Code != http.StatusBadGateway {
 		t.Fatalf("want StatusError 502, got %v", err)
 	}
-	if !RequestNotDelivered(err) {
-		t.Fatal("5xx must count as not delivered")
+	if RequestNotDelivered(err) {
+		t.Fatal("a proxy's 502 may follow a report the panel took")
 	}
 	if strings.Contains(err.Error(), testToken) {
 		t.Fatalf("token leaked in error body: %v", err)
@@ -182,5 +182,105 @@ func TestRestyLoggerRedacts(t *testing.T) {
 	l := &redactingLogger{token: testToken}
 	if got := l.clean("GET http://x/?token=%s failed", testToken); strings.Contains(got, testToken) {
 		t.Fatalf("not redacted: %s", got)
+	}
+}
+
+// Only what is surely a refusal goes back into the counters on v1/v2.
+func TestV1RequestNotDelivered(t *testing.T) {
+	const own = `{"message":"token is error"}`
+	const page = `<html><body>Bad Gateway</body></html>`
+	c := &Client{}
+	for _, tc := range []struct {
+		code int
+		body string
+		want bool
+	}{
+		{500, own, true}, // v2board's abort(500, ...)
+		{500, `{"message":""}`, true},
+		{503, own, true},
+		{500, page, false},
+		{500, "", false}, // PHP died halfway
+		{503, page, false},
+		{502, page, false},
+		{504, page, false},
+		{504, `{"message":"The upstream server is timing out"}`, false}, // an API gateway
+		{520, page, false},
+		{524, page, false},
+		{400, "", true},
+		{403, page, true},
+		{413, page, true},
+		{429, "", true},
+	} {
+		if got := RequestNotDelivered(c.statusError("/push", tc.code, []byte(tc.body))); got != tc.want {
+			t.Errorf("HTTP %d %q: got %v", tc.code, tc.body, got)
+		}
+	}
+}
+
+// A panel behind a proxy goes down: the one report whose fate is unknown is
+// given up, the next ones wait until the panel answers again.
+func TestV1OutageCostsOneReport(t *testing.T) {
+	var up atomic.Bool
+	var pushes, reads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		push := strings.HasSuffix(r.URL.Path, "/push")
+		if push {
+			pushes.Add(1)
+		} else {
+			reads.Add(1)
+		}
+		if !up.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if push {
+			w.Write([]byte(`{"data":true}`))
+			return
+		}
+		w.Write([]byte(fakeConfig))
+	}))
+	defer srv.Close()
+	retry := 0
+	c, _ := New(&conf.NodeConfig{APIHost: srv.URL, NodeID: 7, Key: testToken, Timeout: 2, RetryCount: &retry, APIVersion: conf.APIVersionV1, SpoolDir: t.TempDir()})
+	traffic := []UserTraffic{{UID: 1, Upload: 10, Download: 20}}
+	ctx := context.Background()
+	if err := c.ReportUserTraffic(ctx, traffic); len(Undelivered(err, traffic)) != 0 {
+		t.Fatalf("the first report may have arrived: %v", err)
+	}
+	for range 3 {
+		if err := c.ReportUserTraffic(ctx, traffic); len(Undelivered(err, traffic)) != 1 {
+			t.Fatalf("the next reports must be kept: %v", err)
+		}
+	}
+	if n := pushes.Load(); n != 1 {
+		t.Fatalf("pushed %d times into an outage", n)
+	}
+	up.Store(true)
+	if err := c.ReportUserTraffic(ctx, traffic); err != nil {
+		t.Fatal(err)
+	}
+	before := reads.Load()
+	if err := c.ReportUserTraffic(ctx, traffic); err != nil || reads.Load() != before || pushes.Load() != 3 {
+		t.Fatalf("once it works, a report is one request again: %v", err)
+	}
+	// A failed read is a warning too: nothing is pushed into the outage.
+	up.Store(false)
+	c.GetNodeInfo(ctx)
+	if err := c.ReportUserTraffic(ctx, traffic); len(Undelivered(err, traffic)) != 1 || pushes.Load() != 3 {
+		t.Fatalf("must be kept: %v", err)
+	}
+}
+
+// PHP turns an empty object of the form into a list.
+func TestEmptySettingsFromTheForm(t *testing.T) {
+	c := &Client{NodeId: 1}
+	n, err := c.parseNodeInfo([]byte(`{"protocol":"vless","server_port":443,"network":"tcp","network_settings":[]}`))
+	if err != nil || string(n.Common.NetworkSettings) != "{}" {
+		t.Fatalf("%v %+v", err, n)
+	}
+	_, err = c.parseNodeInfo([]byte(`{"protocol":"vless","server_port":0}`))
+	if err == nil {
+		t.Fatal("port 0")
 	}
 }

@@ -461,7 +461,8 @@ func warnOrphanSpools(nodes []conf.NodeConfig) {
 		for _, o := range orphans {
 			log.Warnf("%s holds %d v3 traffic batches but no configured node uses it (did ApiHost or NodeID change?). "+
 				"Nothing sends them from there: if they belong to a node of this panel, move the files in its pending folder "+
-				"into that node's pending folder under %s; batches older than 7 days must not be resent", o.Dir, o.Batches, base)
+				"into that node's pending folder under %s, unless they were cut more than 30 days ago (or more than the panel's "+
+				"RELAYLINX_NODE_RETENTION_DAYS, if that is less): the panel may have counted them and forgotten it", o.Dir, o.Batches, base)
 		}
 	}
 }
