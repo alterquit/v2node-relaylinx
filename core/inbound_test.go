@@ -98,6 +98,11 @@ func TestAllProtocolsStartOnStableCore(t *testing.T) {
 			c.info.Common.ListenIP = "127.0.0.1"
 			c.info.Common.ServerPort = freePort(t, network)
 			tag := "test-" + c.name
+			// The check before a reload must never refuse what the core can run.
+			c.info.Tag = tag
+			if err := vc.Check(c.info, users, true); err != nil {
+				t.Fatalf("Check: %v", err)
+			}
 			if err := vc.AddNode(tag, c.info); err != nil {
 				t.Fatalf("AddNode: %v", err)
 			}
