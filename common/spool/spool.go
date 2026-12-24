@@ -11,6 +11,10 @@
 // <created> is the time the batch was cut, in Unix nanoseconds padded to 20
 // digits, so sorting the names sorts the batches oldest first. A batch file
 // is written once (temporary file, fsync, rename) and never changed.
+//
+// When the disk does not take a batch (full, read-only, no permission) it is
+// kept in memory instead, with its id, and sent from there; Persist writes it
+// out as soon as the disk works again. Only then can a crash lose it.
 package spool
 
 import (
@@ -23,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,9 +36,12 @@ import (
 
 const (
 	// MaxAge is how long a batch is resent before it is set aside. The panel
-	// remembers batch ids for 30 days and would count a later resend again,
-	// so this stays well inside that.
+	// remembers batch ids for 30 days, so this stays well inside that.
 	MaxAge = 7 * 24 * time.Hour
+
+	// MaxInMemory is how many batches are kept in memory while the disk does
+	// not take them: more than a day of one report a minute.
+	MaxInMemory = 2000
 
 	// Format is the version of the batch file layout.
 	Format = 1
@@ -49,6 +57,17 @@ const (
 // fileIDPattern is the panel's batch id pattern without ':', which is not
 // allowed in Windows file names. Ids made by NewID and Split always match.
 var fileIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{15,63}$`)
+
+// ErrInMemory is wrapped by the error Add returns when the batch is not on
+// disk but was kept in memory and will be sent from there.
+var ErrInMemory = errors.New("kept in memory")
+
+// CorruptError means a batch file is there and readable but does not hold a
+// batch. Any other error from Load may go away by itself.
+type CorruptError struct{ Err error }
+
+func (e *CorruptError) Error() string { return e.Err.Error() }
+func (e *CorruptError) Unwrap() error { return e.Err }
 
 var nameRe = regexp.MustCompile(`^([0-9]{20})-([A-Za-z0-9][A-Za-z0-9._-]{15,63})\.json$`)
 
@@ -81,17 +100,26 @@ func (b *Batch) Totals() (users int, up, down int64) {
 
 // Item is a batch file in the pending folder.
 type Item struct {
-	Name    string
-	ID      string
-	Created time.Time
-	Size    int64
+	Name     string
+	ID       string
+	Created  time.Time
+	Size     int64
+	InMemory bool // the disk has not taken it yet
 }
 
 // Spool is one node's spool directory.
 type Spool struct {
 	dir   string
-	mu    sync.Mutex // serialises changes to the folder
+	mu    sync.Mutex // serialises changes to the folder and guards the fields below
 	drain sync.Mutex // held by whoever is sending this spool's batches
+
+	ready bool // the folders exist and cleanup has run
+	mem   map[string]memBatch
+}
+
+type memBatch struct {
+	item Item
+	data []byte
 }
 
 var (
@@ -102,7 +130,9 @@ var (
 // Open returns the spool in dir, creating it if needed. Every caller in the
 // process gets the same *Spool for the same directory, so a node controller
 // that is being replaced during a reload and its successor never send the
-// same batches at the same time.
+// same batches at the same time, and batches in memory outlive the reload.
+// A folder that cannot be created is not an error: batches then stay in
+// memory, and every Persist tries the folder again.
 func Open(dir string) (*Spool, error) {
 	return open(dir, true)
 }
@@ -145,17 +175,31 @@ func load(abs string, create bool) (*Spool, error) {
 			return nil, err
 		}
 	}
-	if err := os.MkdirAll(pending, 0o700); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Join(abs, deadDir), 0o700); err != nil {
-		return nil, err
-	}
-	s := &Spool{dir: abs}
-	if err := s.cleanup(); err != nil {
-		return nil, err
-	}
+	s := &Spool{dir: abs, mem: map[string]memBatch{}}
+	_ = s.prepare()
 	return s, nil
+}
+
+// prepare creates the folders and repairs what a crash left, once. The caller
+// holds s.mu (or is the only one with s).
+func (s *Spool) prepare() error {
+	if s.ready {
+		return nil
+	}
+	for _, d := range []string{s.dir, filepath.Join(s.dir, pendingDir), filepath.Join(s.dir, deadDir)} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return err
+		}
+		// An existing folder keeps its mode; the batches name customers' ids.
+		if fi, err := os.Stat(d); err == nil && fi.Mode().Perm()&0o077 != 0 {
+			_ = os.Chmod(d, 0o700)
+		}
+	}
+	if err := s.cleanup(); err != nil {
+		return err
+	}
+	s.ready = true
+	return nil
 }
 
 // cleanup repairs what a crash can leave behind:
@@ -205,14 +249,69 @@ func (s *Spool) Dir() string { return s.dir }
 func (s *Spool) DeadLetterDir() string { return filepath.Join(s.dir, deadDir) }
 
 // Add writes b to the pending folder. Once Add returns nil the batch is on
-// disk and stays there until Remove, Replace or DeadLetter.
+// disk and stays there until Remove, Replace or DeadLetter. An error wrapping
+// ErrInMemory means the disk did not take it and the spool holds it in memory;
+// after any other error the caller still owns the traffic.
 func (s *Spool) Add(b Batch) (Item, error) {
-	return s.addAt(b, time.Now())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	it, data, err := encode(b, time.Now())
+	if err != nil {
+		return Item{}, err
+	}
+	err = s.prepare()
+	if err == nil {
+		err = writeAtomic(filepath.Join(s.dir, pendingDir), it.Name, data)
+	}
+	if err == nil {
+		return it, nil
+	}
+	if len(s.mem) >= MaxInMemory {
+		return Item{}, err
+	}
+	it.InMemory = true
+	s.mem[it.Name] = memBatch{it, data}
+	return it, fmt.Errorf("%w: %w", ErrInMemory, err)
 }
 
-func (s *Spool) addAt(b Batch, created time.Time) (Item, error) {
+// Persist writes the batches held in memory to disk. It returns the first
+// error; what could not be written stays in memory.
+func (s *Spool) Persist() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.mem) == 0 {
+		return nil
+	}
+	if err := s.prepare(); err != nil {
+		return err
+	}
+	for name, m := range s.mem {
+		if err := writeAtomic(filepath.Join(s.dir, pendingDir), name, m.data); err != nil {
+			return err
+		}
+		delete(s.mem, name)
+	}
+	return nil
+}
+
+// Unsaved counts the batches that exist only in the memory of this process,
+// over every open spool. They are lost when it exits.
+func Unsaved() int {
+	openMu.Lock()
+	defer openMu.Unlock()
+	n := 0
+	for _, s := range opened {
+		s.mu.Lock()
+		n += len(s.mem)
+		s.mu.Unlock()
+	}
+	return n
+}
+
+// encode gives b its file name and content.
+func encode(b Batch, created time.Time) (Item, []byte, error) {
 	if !fileIDPattern.MatchString(b.ID) {
-		return Item{}, fmt.Errorf("invalid batch id %q", b.ID)
+		return Item{}, nil, fmt.Errorf("invalid batch id %q", b.ID)
 	}
 	if b.Format == 0 {
 		b.Format = Format
@@ -222,19 +321,11 @@ func (s *Spool) addAt(b Batch, created time.Time) (Item, error) {
 	}
 	data, err := json.Marshal(b)
 	if err != nil {
-		return Item{}, err
+		return Item{}, nil, err
 	}
-	nanos := created.UnixNano()
-	if nanos < 0 {
-		nanos = 0
-	}
+	nanos := max(created.UnixNano(), 0)
 	name := fmt.Sprintf("%020d-%s.json", nanos, b.ID)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := writeAtomic(filepath.Join(s.dir, pendingDir), name, data); err != nil {
-		return Item{}, err
-	}
-	return Item{Name: name, ID: b.ID, Created: time.Unix(0, nanos), Size: int64(len(data))}, nil
+	return Item{Name: name, ID: b.ID, Created: time.Unix(0, nanos), Size: int64(len(data))}, data, nil
 }
 
 // writeAtomic writes data to a temporary file in dir, syncs it and renames it
@@ -288,14 +379,22 @@ func parseName(name string) (Item, bool) {
 	return Item{Name: name, ID: m[2], Created: time.Unix(0, nanos)}, true
 }
 
-// List returns the pending batches, oldest first.
+// List returns the pending batches, oldest first, those in memory included.
+// When the folder cannot be read it still returns those in memory.
 func (s *Spool) List() ([]Item, error) {
-	// os.ReadDir sorts by name, which sorts by creation time.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	entries, err := os.ReadDir(filepath.Join(s.dir, pendingDir))
+	if len(s.mem) > 0 {
+		err = nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	items := make([]Item, 0, len(entries))
+	items := make([]Item, 0, len(entries)+len(s.mem))
+	for _, m := range s.mem {
+		items = append(items, m.item)
+	}
 	for _, e := range entries {
 		if !e.Type().IsRegular() {
 			continue
@@ -311,37 +410,46 @@ func (s *Spool) List() ([]Item, error) {
 		it.Size = info.Size()
 		items = append(items, it)
 	}
+	// By name, which is by creation time.
+	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
 	return items, nil
 }
 
 // Load reads a pending batch. An error wrapping fs.ErrNotExist means the
-// batch has been handled meanwhile; any other error means the file is
-// unusable.
+// batch has been handled meanwhile, a *CorruptError that the file is
+// unusable. Anything else (too many open files, an I/O error) says nothing
+// about the batch, which stays pending.
 func (s *Spool) Load(it Item) (*Batch, error) {
-	b, err := readBatch(filepath.Join(s.dir, pendingDir, it.Name))
-	if err != nil {
-		return nil, err
+	s.mu.Lock()
+	m, inMemory := s.mem[it.Name]
+	s.mu.Unlock()
+	data := m.data
+	if !inMemory {
+		var err error
+		if data, err = os.ReadFile(filepath.Join(s.dir, pendingDir, it.Name)); err != nil {
+			return nil, err
+		}
 	}
-	if b.ID != it.ID {
-		return nil, fmt.Errorf("%s holds batch id %q", it.Name, b.ID)
+	b, err := decode(data)
+	if err == nil && b.ID != it.ID {
+		err = fmt.Errorf("holds batch id %q", b.ID)
+	}
+	if err != nil {
+		return nil, &CorruptError{fmt.Errorf("%s: %w", it.Name, err)}
 	}
 	return b, nil
 }
 
-func readBatch(path string) (*Batch, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
+func decode(data []byte) (*Batch, error) {
 	var b Batch
 	if err := json.Unmarshal(data, &b); err != nil {
-		return nil, fmt.Errorf("%s: %w", filepath.Base(path), err)
+		return nil, err
 	}
 	if b.Format != Format {
-		return nil, fmt.Errorf("%s: unsupported format %d", filepath.Base(path), b.Format)
+		return nil, fmt.Errorf("unsupported format %d", b.Format)
 	}
 	if b.Traffic == nil {
-		return nil, fmt.Errorf("%s: no traffic list", filepath.Base(path))
+		return nil, errors.New("no traffic list")
 	}
 	return &b, nil
 }
@@ -351,6 +459,14 @@ func readBatch(path string) (*Batch, error) {
 func (s *Spool) Remove(it Item) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.remove(it)
+}
+
+func (s *Spool) remove(it Item) error {
+	if _, ok := s.mem[it.Name]; ok {
+		delete(s.mem, it.Name)
+		return nil
+	}
 	err := os.Remove(filepath.Join(s.dir, pendingDir, it.Name))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -370,7 +486,12 @@ func (s *Spool) DeadLetter(it Item, reason string) (string, error) {
 		return "", err
 	}
 	dst := filepath.Join(dead, it.Name)
-	if err := os.Rename(filepath.Join(s.dir, pendingDir, it.Name), dst); err != nil {
+	if m, ok := s.mem[it.Name]; ok {
+		if err := writeAtomic(dead, it.Name, m.data); err != nil {
+			return "", err
+		}
+		delete(s.mem, it.Name)
+	} else if err := os.Rename(filepath.Join(s.dir, pendingDir, it.Name), dst); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", nil
 		}
@@ -386,14 +507,25 @@ func (s *Spool) DeadLetter(it Item, reason string) (string, error) {
 // Replace swaps a batch for parts made by Split, after the panel refused it as
 // too large. The parts keep the original's place in the queue. They are
 // written before the original is removed; cleanup finishes or undoes a
-// Replace that a crash interrupted.
+// Replace that a crash interrupted. A batch in memory is replaced in memory.
 func (s *Spool) Replace(it Item, parts []Batch) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, inMemory := s.mem[it.Name]
 	for _, p := range parts {
-		if _, err := s.addAt(p, it.Created); err != nil {
+		pi, data, err := encode(p, it.Created)
+		if err != nil {
+			return err
+		}
+		if inMemory {
+			pi.InMemory = true
+			s.mem[pi.Name] = memBatch{pi, data}
+		} else if err := writeAtomic(filepath.Join(s.dir, pendingDir), pi.Name, data); err != nil {
+			_ = s.cleanup() // takes a first half back out, so it is never sent next to the original
 			return err
 		}
 	}
-	return s.Remove(it)
+	return s.remove(it)
 }
 
 // Split cuts b into two halves for a panel that refused it as too large. The
@@ -423,25 +555,31 @@ func (s *Spool) TryLockDrain() bool { return s.drain.TryLock() }
 func (s *Spool) UnlockDrain() { s.drain.Unlock() }
 
 // Overdue sorts items (oldest first) into those to set aside and those to
-// keep: expired holds the batches older than MaxAge at now; overSize holds the
-// oldest of the rest while their total size is above maxBytes (0 means no
+// keep: expired holds the batches whose age is above MaxAge; overSize holds the
+// oldest of the rest while those on disk take more than maxBytes (0 means no
 // limit).
-func Overdue(items []Item, now time.Time, maxBytes int64) (expired, overSize, keep []Item) {
+func Overdue(items []Item, age func(Item) time.Duration, maxBytes int64) (expired, overSize, keep []Item) {
 	var total int64
 	for _, it := range items {
-		if now.Sub(it.Created) > MaxAge {
+		if age(it) > MaxAge {
 			expired = append(expired, it)
 			continue
 		}
 		keep = append(keep, it)
-		total += it.Size
+		if !it.InMemory {
+			total += it.Size
+		}
 	}
-	for maxBytes > 0 && total > maxBytes && len(keep) > 0 {
-		total -= keep[0].Size
-		overSize = append(overSize, keep[0])
-		keep = keep[1:]
+	rest := keep[:0:0]
+	for _, it := range keep {
+		if maxBytes > 0 && total > maxBytes && !it.InMemory {
+			total -= it.Size
+			overSize = append(overSize, it)
+			continue
+		}
+		rest = append(rest, it)
 	}
-	return expired, overSize, keep
+	return expired, overSize, rest
 }
 
 // Orphan is a spool directory that still holds batches but belongs to no

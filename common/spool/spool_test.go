@@ -1,6 +1,7 @@
 package spool
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,6 +29,15 @@ func openTemp(t *testing.T) *Spool {
 		t.Fatal(err)
 	}
 	return s
+}
+
+// addAt writes b as if it had been cut at created.
+func (s *Spool) addAt(b Batch, created time.Time) (Item, error) {
+	it, data, err := encode(b, created)
+	if err != nil {
+		return Item{}, err
+	}
+	return it, writeAtomic(filepath.Join(s.dir, pendingDir), it.Name, data)
 }
 
 func pendingNames(t *testing.T, s *Spool) []string {
@@ -230,8 +240,16 @@ func TestUnreadableBatch(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(s.Dir(), pendingDir, it.Name), []byte("{garbage"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Load(it); err == nil || os.IsNotExist(err) {
-		t.Fatalf("corrupt file must give a non-NotExist error, got %v", err)
+	var corrupt *CorruptError
+	if _, err := s.Load(it); !errors.As(err, &corrupt) {
+		t.Fatalf("a corrupt file must give a CorruptError, got %v", err)
+	}
+	// A failing read (here: a folder) is not the batch's fault.
+	if err := os.Mkdir(filepath.Join(s.Dir(), pendingDir, "dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Load(Item{Name: "dir", ID: it.ID}); err == nil || errors.As(err, &corrupt) {
+		t.Fatalf("an unreadable file must not count as corrupt, got %v", err)
 	}
 	if err := s.Remove(it); err != nil {
 		t.Fatal(err)
@@ -257,7 +275,11 @@ func TestDeadLetter(t *testing.T) {
 	if items, _ := s.List(); len(items) != 0 {
 		t.Fatal("dead letter still pending")
 	}
-	if b, err := readBatch(dst); err != nil || b.ID != it.ID {
+	data, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, err := decode(data); err != nil || b.ID != it.ID {
 		t.Fatalf("dead letter content: %v", err)
 	}
 	reason, err := os.ReadFile(dst + ".reason")
@@ -277,7 +299,10 @@ func TestOverdue(t *testing.T) {
 		{ID: "b", Created: now.Add(-time.Hour), Size: 100},
 		{ID: "c", Created: now, Size: 100},
 	}
-	expired, over, keep := Overdue(items, now, 250)
+	at := func(now time.Time) func(Item) time.Duration {
+		return func(it Item) time.Duration { return now.Sub(it.Created) }
+	}
+	expired, over, keep := Overdue(items, at(now), 250)
 	if len(expired) != 1 || expired[0].ID != "old" {
 		t.Fatalf("expired %+v", expired)
 	}
@@ -287,13 +312,13 @@ func TestOverdue(t *testing.T) {
 	if len(keep) != 2 || keep[0].ID != "b" || keep[1].ID != "c" {
 		t.Fatalf("keep %+v", keep)
 	}
-	if _, over, keep := Overdue(items, now, 0); len(over) != 0 || len(keep) != 3 {
+	if _, over, keep := Overdue(items, at(now), 0); len(over) != 0 || len(keep) != 3 {
 		t.Fatal("0 must mean no size limit")
 	}
-	if expired, _, _ := Overdue(items[1:2], now.Add(5*24*time.Hour), 0); len(expired) != 0 {
+	if expired, _, _ := Overdue(items[1:2], at(now.Add(5*24*time.Hour)), 0); len(expired) != 0 {
 		t.Fatal("a 7-day-old batch is not expired yet")
 	}
-	if expired, _, _ := Overdue(items[1:2], now.Add(5*24*time.Hour+time.Second), 0); len(expired) != 1 {
+	if expired, _, _ := Overdue(items[1:2], at(now.Add(5*24*time.Hour+time.Second)), 0); len(expired) != 1 {
 		t.Fatal("past 7 days the batch expires")
 	}
 }
@@ -382,6 +407,86 @@ func TestCleanupInterruptedSplit(t *testing.T) {
 	want := []string{cparts[0].ID, cparts[1].ID, partial.ID}
 	if strings.Join(ids, ",") != strings.Join(want, ",") {
 		t.Fatalf("after cleanup got %v, want %v", ids, want)
+	}
+}
+
+// While the disk takes nothing (here: the folder cannot be created), batches
+// stay in memory with their ids, are listed and loaded like any other, and go
+// to disk as soon as it works again.
+func TestMemoryWhileTheDiskFails(t *testing.T) {
+	blocker := filepath.Join(t.TempDir(), "spool")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(filepath.Join(blocker, "node"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := testBatch(t, Entry{1, 1, 1}, Entry{2, 2, 2})
+	it, err := s.Add(b)
+	if !errors.Is(err, ErrInMemory) || !it.InMemory {
+		t.Fatalf("want the batch kept in memory, got %v %+v", err, it)
+	}
+	items, err := s.List()
+	if err != nil || len(items) != 1 || items[0].ID != b.ID {
+		t.Fatalf("list %+v %v", items, err)
+	}
+	if got, err := s.Load(items[0]); err != nil || got.ID != b.ID || len(got.Traffic) != 2 {
+		t.Fatalf("load %+v %v", got, err)
+	}
+	if Unsaved() < 1 {
+		t.Fatal("an unsaved batch must be counted")
+	}
+	if s.Persist() == nil {
+		t.Fatal("Persist must report that the disk still fails")
+	}
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Persist(); err != nil {
+		t.Fatal(err)
+	}
+	if names := pendingNames(t, s); len(names) != 1 || names[0] != it.Name {
+		t.Fatalf("after Persist: %v", names)
+	}
+	if items, _ := s.List(); len(items) != 1 || items[0].InMemory {
+		t.Fatalf("listed twice or still in memory: %+v", items)
+	}
+	restarted, _ := load(s.Dir(), false)
+	if items, _ := restarted.List(); len(items) != 1 || items[0].ID != b.ID {
+		t.Fatalf("not on disk after Persist: %+v", items)
+	}
+}
+
+func TestMemoryIsBounded(t *testing.T) {
+	blocker := filepath.Join(t.TempDir(), "spool")
+	if err := os.WriteFile(blocker, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := load(filepath.Join(blocker, "node"), true)
+	for i := 0; i < MaxInMemory; i++ {
+		if _, err := s.Add(testBatch(t)); !errors.Is(err, ErrInMemory) {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Add(testBatch(t)); err == nil || errors.Is(err, ErrInMemory) {
+		t.Fatalf("past the limit the caller must keep the traffic, got %v", err)
+	}
+}
+
+// An existing folder that others can read is closed: batches name customers.
+func TestFoldersArePrivate(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "node")
+	if err := os.MkdirAll(filepath.Join(dir, pendingDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{dir, filepath.Join(dir, pendingDir), filepath.Join(dir, deadDir)} {
+		if fi, err := os.Stat(d); err != nil || fi.Mode().Perm() != 0o700 {
+			t.Fatalf("%s: %v %v", d, fi.Mode(), err)
+		}
 	}
 }
 
