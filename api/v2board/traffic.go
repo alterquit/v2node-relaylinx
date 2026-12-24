@@ -39,6 +39,16 @@ const (
 	// leftoverWarnEvery is how often waiting v3 batches are logged while the
 	// v1/v2 API is in use.
 	leftoverWarnEvery = time.Hour
+	// diskWarnEvery is how often a disk that does not take batches is logged.
+	diskWarnEvery = 10 * time.Minute
+	// expireAfter is how long this process tries to send a batch before it may
+	// set it aside for its age: a node that was switched off for more than a
+	// week sends what it still has, and a clock that is wrong at boot does not
+	// throw good batches away.
+	expireAfter = time.Hour
+	// trafficStuckAfter is how long the panel may refuse v3 traffic while it
+	// answers everything else before auto mode reports new traffic on v1/v2.
+	trafficStuckAfter = 15 * time.Minute
 	maxAgeText        = "7 days"
 )
 
@@ -51,6 +61,13 @@ type trafficState struct {
 	failures int
 	nextTry  time.Time
 	lastWarn time.Time
+	diskWarn time.Time
+	// cut is when this process cut a batch, with Go's monotonic clock, so
+	// setting the system clock does not change the batch's age.
+	cut map[string]time.Time
+	// refusedSince is when the panel began to answer v3 traffic with anything
+	// but success. Zero after a success; no answer at all does not count.
+	refusedSince time.Time
 }
 
 // ReportUserTraffic hands traffic drained from the counters to the panel.
@@ -60,14 +77,41 @@ type trafficState struct {
 //
 // v3: the slice becomes one or more batches with random ids, which are
 // written to the spool and then sent, oldest batch first. It returns nil once
-// the traffic is on disk, whether or not the panel has confirmed it yet: a
+// the spool has the traffic, whether or not the panel has confirmed it yet: a
 // batch that is not confirmed is resent later with the same batch id, which
 // the panel counts once.
+//
+// Whichever API takes the new traffic, batches already cut for v3 only ever go
+// to v3: a slice of traffic is in exactly one place.
 func (c *Client) ReportUserTraffic(ctx context.Context, userTraffic []UserTraffic) error {
-	if c.useV3(ctx) {
+	if c.useV3(ctx) && !c.leaveV3WhenTrafficStuck(ctx) {
 		return c.reportTrafficV3(ctx, userTraffic)
 	}
-	return c.reportTrafficV1(ctx, userTraffic)
+	err := c.reportTrafficV1(ctx, userTraffic)
+	c.drainLeftovers(ctx)
+	return err
+}
+
+// leaveV3WhenTrafficStuck moves auto mode back to v1/v2 when the panel has
+// refused v3 traffic for a while although it answers the v1/v2 API. A panel
+// that is down altogether is no reason: the spool loses nothing, v1 might.
+func (c *Client) leaveV3WhenTrafficStuck(ctx context.Context) bool {
+	if c.version != conf.APIVersionAuto || !c.trafficStuck() || !c.v1Answers(ctx) {
+		return false
+	}
+	c.leaveV3("the panel has not accepted v3 traffic for " + trafficStuckAfter.String() + " while v1/v2 works")
+	return true
+}
+
+func (c *Client) trafficStuck() bool {
+	since := c.trafficRefusedSince()
+	return !since.IsZero() && c.now().Sub(since) >= trafficStuckAfter
+}
+
+func (c *Client) trafficRefusedSince() time.Time {
+	c.traffic.mu.Lock()
+	defer c.traffic.mu.Unlock()
+	return c.traffic.refusedSince
 }
 
 func (c *Client) reportTrafficV1(ctx context.Context, userTraffic []UserTraffic) error {
@@ -127,13 +171,36 @@ func (c *Client) reportTrafficV3(ctx context.Context, userTraffic []UserTraffic)
 		return &SpoolError{Err: err, Unsaved: userTraffic}
 	}
 	for i := range batches {
-		if _, err := sp.Add(batches[i]); err != nil {
-			c.logger().WithError(err).Errorf("Could not write a traffic batch to %s; keeping the traffic in memory for the next report", sp.Dir())
+		_, err := sp.Add(batches[i])
+		if errors.Is(err, spool.ErrInMemory) {
+			c.warnDisk(sp, err)
+		} else if err != nil {
+			c.logger().WithError(err).Errorf("Could not keep a traffic batch for %s; the traffic goes back into the counters for the next report", sp.Dir())
 			return &SpoolError{Err: err, Unsaved: batchTraffic(batches[i:])}
 		}
+		c.traffic.mu.Lock()
+		if c.traffic.cut == nil {
+			c.traffic.cut = map[string]time.Time{}
+		}
+		c.traffic.cut[batches[i].ID] = c.now()
+		c.traffic.mu.Unlock()
 	}
 	c.drainSpool(ctx, sp)
 	return nil
+}
+
+// warnDisk logs that batches are only in memory, at most every ten minutes.
+func (c *Client) warnDisk(sp *spool.Spool, err error) {
+	c.traffic.mu.Lock()
+	now := c.now()
+	due := c.traffic.diskWarn.IsZero() || now.Sub(c.traffic.diskWarn) >= diskWarnEvery
+	if due {
+		c.traffic.diskWarn = now
+	}
+	c.traffic.mu.Unlock()
+	if due {
+		c.logger().WithError(err).Errorf("Traffic batches cannot be written to %s. They are sent from memory; those the panel has not confirmed are lost if v2node stops before the disk works again", sp.Dir())
+	}
 }
 
 // cutBatches turns a traffic slice into batches of at most maxBatchEntries
@@ -167,11 +234,10 @@ func batchTraffic(batches []spool.Batch) []UserTraffic {
 	return out
 }
 
-// RetryPendingTraffic resends v3 batches that are still waiting on disk. On
-// the v1/v2 API it sends nothing (see checkLeftovers).
+// RetryPendingTraffic resends v3 batches that are still waiting.
 func (c *Client) RetryPendingTraffic(ctx context.Context) {
 	if !c.useV3(ctx) {
-		c.checkLeftovers()
+		c.drainLeftovers(ctx)
 		return
 	}
 	sp, err := c.openSpool(false)
@@ -204,50 +270,38 @@ func (c *Client) openSpool(create bool) (*spool.Spool, error) {
 	return sp, nil
 }
 
-// checkLeftovers runs while the v1/v2 API is in use. Batches cut for v3 are
-// never sent through v1/v2 (their batch ids mean nothing there, and v1 would
-// count a resend twice), so they wait for the panel to offer v3 again. They
-// are still set aside after spool.MaxAge, and logged once an hour.
-func (c *Client) checkLeftovers() {
+// drainLeftovers runs while the v1/v2 API is in use. Batches cut for v3 never
+// go through v1/v2 (v1 has no batch ids, so a batch whose answer was lost would
+// be counted twice). They are still offered to the v3 traffic route every few
+// minutes, whatever /api/v3/meta says: a panel that is on its way back to v1
+// (RELAYLINX_NODE_API=drain) lists v3 no more but takes them. A node that never
+// used v3 has no spool and sends nothing here.
+func (c *Client) drainLeftovers(ctx context.Context) {
 	sp, err := c.openSpool(false)
 	if err != nil {
 		c.logger().WithError(err).Warn("Open traffic spool failed")
 		return
 	}
-	if sp == nil || !sp.TryLockDrain() {
-		return
+	if sp != nil {
+		c.drainSpool(ctx, sp)
 	}
-	defer sp.UnlockDrain()
-	items, err := sp.List()
-	if err != nil {
-		c.logger().WithError(err).Warn("Read traffic spool failed")
-		return
-	}
-	items = c.setAside(sp, items)
-	if len(items) == 0 {
-		return
-	}
-	now := c.now()
+}
+
+// warnLeftovers logs, once an hour, that v3 batches wait while the v3 traffic
+// route is not there.
+func (c *Client) warnLeftovers(sp *spool.Spool, waiting int, oldest time.Time) {
 	c.traffic.mu.Lock()
+	now := c.now()
 	due := c.traffic.lastWarn.IsZero() || now.Sub(c.traffic.lastWarn) >= leftoverWarnEvery
 	if due {
 		c.traffic.lastWarn = now
 	}
 	c.traffic.mu.Unlock()
-	if !due {
-		return
+	if due {
+		c.logger().Warnf("%d traffic batches cut for the v3 node API (oldest from %s) are waiting in %s, but the panel does not take v3 traffic now. "+
+			"They are never sent through v1/v2. Set RELAYLINX_NODE_API=drain on the panel to take them; after %s they move to the dead-letter folder",
+			waiting, oldest.Format(time.RFC3339), sp.Dir(), maxAgeText)
 	}
-	why := "the panel does not offer the v3 node API right now"
-	if c.version == conf.APIVersionV1 {
-		why = "ApiVersion is v1"
-	}
-	var size int64
-	for _, it := range items {
-		size += it.Size
-	}
-	c.logger().Warnf("%d traffic batches (%d KB, oldest cut %s) are waiting in %s for the v3 node API, but this node uses the v1/v2 API (%s). "+
-		"They are not sent through v1/v2; they stay on disk until the panel offers v3 again and move to the dead-letter folder after %s",
-		len(items), (size+1023)/1024, items[0].Created.Format(time.RFC3339), sp.Dir(), why, maxAgeText)
 }
 
 // drainSpool sends the waiting batches, oldest first, until one is not
@@ -257,6 +311,9 @@ func (c *Client) drainSpool(ctx context.Context, sp *spool.Spool) {
 		return // another report is sending this node's batches right now
 	}
 	defer sp.UnlockDrain()
+	if err := sp.Persist(); err != nil {
+		c.warnDisk(sp, err)
+	}
 	items, err := sp.List()
 	if err != nil {
 		c.logger().WithError(err).Error("Read traffic spool failed")
@@ -264,6 +321,10 @@ func (c *Client) drainSpool(ctx context.Context, sp *spool.Spool) {
 	}
 	items = c.setAside(sp, items)
 	if len(items) == 0 {
+		// Nothing is waiting, so nothing is stuck (any more).
+		c.traffic.mu.Lock()
+		c.traffic.refusedSince = time.Time{}
+		c.traffic.mu.Unlock()
 		return
 	}
 	if wait := c.retryAt(); c.now().Before(wait) {
@@ -279,9 +340,16 @@ func (c *Client) drainSpool(ctx context.Context, sp *spool.Spool) {
 		if errors.Is(err, fs.ErrNotExist) {
 			continue // handled meanwhile
 		}
-		if err != nil {
+		var corrupt *spool.CorruptError
+		if errors.As(err, &corrupt) {
 			c.deadLetter(sp, it, nil, "unreadable batch file: "+err.Error())
 			continue
+		}
+		if err != nil {
+			// Too many open files, an I/O error: says nothing about the batch.
+			c.logger().WithError(err).Errorf("Reading traffic batch %s failed; it stays in the spool", it.ID)
+			c.holdOff(metaRetryInterval)
+			return
 		}
 		res := c.sendBatch(ctx, b)
 		switch res.outcome {
@@ -311,6 +379,11 @@ func (c *Client) drainSpool(ctx context.Context, sp *spool.Spool) {
 				return
 			}
 		case outcomeGone:
+			if !c.onV3() {
+				c.holdOff(setupRetry)
+				c.warnLeftovers(sp, len(items)+1, it.Created)
+				return
+			}
 			if c.version == conf.APIVersionAuto {
 				c.recheckSoon()
 				c.holdOff(metaRetryInterval)
@@ -349,7 +422,7 @@ func drainBudget(ctx context.Context) time.Duration {
 // setAside moves batches older than spool.MaxAge, then the oldest batches
 // beyond the size cap, to the dead-letter folder, and returns the rest.
 func (c *Client) setAside(sp *spool.Spool, items []spool.Item) []spool.Item {
-	expired, over, keep := spool.Overdue(items, c.now(), c.traffic.maxBytes)
+	expired, over, keep := spool.Overdue(items, c.batchAge, c.traffic.maxBytes)
 	for _, it := range expired {
 		c.deadLetter(sp, it, nil, "not accepted by the panel within "+maxAgeText+" of being cut; "+
 			"the panel forgets batch ids after 30 days, so it is not resent any more")
@@ -359,6 +432,22 @@ func (c *Client) setAside(sp *spool.Spool, items []spool.Item) []spool.Item {
 			c.traffic.maxBytes>>20))
 	}
 	return keep
+}
+
+// batchAge is how long ago a batch was cut; 0 for one from an earlier run
+// until this process has had expireAfter to send it.
+func (c *Client) batchAge(it spool.Item) time.Duration {
+	now := c.now()
+	c.traffic.mu.Lock()
+	cut, here := c.traffic.cut[it.ID]
+	c.traffic.mu.Unlock()
+	if here {
+		return now.Sub(cut)
+	}
+	if now.Sub(c.started) < expireAfter {
+		return 0
+	}
+	return now.Sub(it.Created)
 }
 
 // deadLetter moves a batch to the dead-letter folder and logs it loudly: its
@@ -387,12 +476,12 @@ func (c *Client) deadLetter(sp *spool.Spool, it spool.Item, b *spool.Batch, reas
 type outcome int
 
 const (
-	outcomeDone   outcome = iota // 2xx: the panel owns the batch
+	outcomeDone   outcome = iota // 2xx naming the batch: the panel owns it
 	outcomeRetry                 // unknown whether it arrived: resend the same batch later
 	outcomeSetup                 // 400, 401, 404 node_not_found, anything unexpected: keep, retry slowly
 	outcomeGone                  // 404 without a v3 body: the panel has no v3 routes
 	outcomeSplit                 // 413: nothing recorded, split into new batches
-	outcomeReject                // 409, 422: can never be accepted, dead-letter
+	outcomeReject                // 409, 422 with a v3 error code: can never be accepted, dead-letter
 )
 
 type sendResult struct {
@@ -434,19 +523,35 @@ func (c *Client) sendBatch(ctx context.Context, b *spool.Batch) sendResult {
 	if err != nil {
 		return sendResult{outcome: outcomeRetry, err: c.redact(err)}
 	}
-	res := classifyTraffic(r.StatusCode(), r.Header(), r.Body(), c.now())
+	res := classifyTraffic(b.ID, r.StatusCode(), r.Header(), r.Body(), c.now())
 	res.message = c.redactString(res.message)
+	c.traffic.mu.Lock()
+	defer c.traffic.mu.Unlock()
+	switch res.outcome {
+	case outcomeDone, outcomeReject, outcomeSplit:
+		c.traffic.refusedSince = time.Time{}
+	default:
+		if c.traffic.refusedSince.IsZero() {
+			c.traffic.refusedSince = c.now()
+		}
+	}
+	if res.outcome == outcomeDone || res.outcome == outcomeReject {
+		delete(c.traffic.cut, b.ID)
+	}
 	return res
 }
 
-// classifyTraffic decides what to do with a batch from the panel's answer,
-// by status code as the panel's docs ask (a proxy in front of the panel may
-// answer with another body).
-func classifyTraffic(status int, h http.Header, body []byte, now time.Time) sendResult {
+// classifyTraffic decides what to do with batch id from the panel's answer.
+// A batch leaves the spool only on an answer that is certainly the v3 node
+// API's own: a success must name the batch, a refusal for good must carry a v3
+// error code. Anything a proxy, a login page or a cut connection can produce
+// (a 200 with HTML, half a body) leaves it unknown, and the batch is resent.
+func classifyTraffic(id string, status int, h http.Header, body []byte, now time.Time) sendResult {
 	res := sendResult{status: status}
 	var env struct {
 		Data struct {
-			Status string `json:"status"`
+			BatchID string `json:"batch_id"`
+			Status  string `json:"status"`
 		} `json:"data"`
 		Error struct {
 			Code    string `json:"code"`
@@ -468,8 +573,14 @@ func classifyTraffic(status int, h http.Header, body []byte, now time.Time) send
 	}
 	switch {
 	case status >= 200 && status < 300:
-		res.outcome = outcomeDone // accepted, deferred or duplicate
-	case status == http.StatusConflict || status == http.StatusUnprocessableEntity:
+		switch {
+		case env.Data.BatchID == id && (env.Data.Status == "accepted" || env.Data.Status == "duplicate"):
+			res.outcome = outcomeDone
+		default:
+			res.outcome = outcomeRetry
+			res.message = "the answer is not the panel's confirmation of this batch"
+		}
+	case env.Error.Code != "" && (status == http.StatusConflict || status == http.StatusUnprocessableEntity):
 		res.outcome = outcomeReject
 	case status == http.StatusRequestEntityTooLarge:
 		res.outcome = outcomeSplit

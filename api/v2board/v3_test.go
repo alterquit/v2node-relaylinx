@@ -3,8 +3,10 @@ package panel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wyx2685/v2node/common/spool"
 	"github.com/wyx2685/v2node/conf"
 )
 
@@ -140,6 +143,12 @@ func TestV3ErrorsDoNotLeakToken(t *testing.T) {
 	if got := c.redactString("echo " + testToken); strings.Contains(got, testToken) {
 		t.Fatal("redactString")
 	}
+	// Inside a URL a token looks different.
+	const odd = "a+b/c=d&e"
+	msg := `Get "http://panel/x?node_id=1&token=` + url.QueryEscape(odd) + `": dial tcp: refused`
+	if got := withoutToken(msg, odd); strings.Contains(got, url.QueryEscape(odd)) || !strings.Contains(got, "token=***") {
+		t.Fatalf("escaped token left in %q", got)
+	}
 }
 
 func TestClassifyTraffic(t *testing.T) {
@@ -159,10 +168,17 @@ func TestClassifyTraffic(t *testing.T) {
 		code       string
 		retryAfter time.Duration
 	}{
-		{200, `{"data":{"status":"accepted","users":2}}`, nil, outcomeDone, "accepted", 0},
-		{202, `{"data":{"status":"deferred","users":2}}`, nil, outcomeDone, "deferred", 0},
-		{200, `{"data":{"status":"duplicate","first_seen_at":1}}`, nil, outcomeDone, "duplicate", 0},
-		{204, ``, nil, outcomeDone, "", 0},
+		{200, `{"data":{"batch_id":"b1","status":"accepted","users":2}}`, nil, outcomeDone, "accepted", 0},
+		{200, `{"data":{"batch_id":"b1","status":"duplicate","first_seen_at":1}}`, nil, outcomeDone, "duplicate", 0},
+		// Only the panel's own confirmation of this very batch lets it go.
+		{200, `{"data":{"batch_id":"b2","status":"accepted"}}`, nil, outcomeRetry, "accepted", 0},
+		{200, `{"data":{"status":"accepted","users":2}}`, nil, outcomeRetry, "accepted", 0},
+		{200, `{"data":{"batch_id":"b1","status":"queued"}}`, nil, outcomeRetry, "queued", 0},
+		{200, `{"data":{"batch_id":"b1","sta`, nil, outcomeRetry, "", 0},
+		{200, `<html>sign in</html>`, nil, outcomeRetry, "", 0},
+		{204, ``, nil, outcomeRetry, "", 0},
+		{409, `<html>conflict</html>`, nil, outcomeSetup, "", 0},
+		{422, `{"message":"The given data was invalid."}`, nil, outcomeSetup, "", 0},
 		{409, `{"error":{"code":"batch_conflict","message":"m"}}`, nil, outcomeReject, "batch_conflict", 0},
 		{422, `{"error":{"code":"invalid_payload","message":"m"}}`, nil, outcomeReject, "invalid_payload", 0},
 		{413, `{"error":{"code":"batch_too_large","message":"m"}}`, nil, outcomeSplit, "batch_too_large", 0},
@@ -187,7 +203,7 @@ func TestClassifyTraffic(t *testing.T) {
 		if h == nil {
 			h = http.Header{}
 		}
-		got := classifyTraffic(tc.status, h, []byte(tc.body), now)
+		got := classifyTraffic("b1", tc.status, h, []byte(tc.body), now)
 		if got.outcome != tc.want || got.code != tc.code || got.retryAfter != tc.retryAfter {
 			t.Errorf("%d %s: got outcome %d code %q retryAfter %v; want %d %q %v",
 				tc.status, tc.body, got.outcome, got.code, got.retryAfter, tc.want, tc.code, tc.retryAfter)
@@ -206,7 +222,10 @@ func TestV3TrafficAnswers(t *testing.T) {
 		wait       time.Duration // until the next attempt (0: none scheduled)
 	}{
 		{"accepted", 200, "", 0, 0, 0},
-		{"deferred", 202, "", 0, 0, 0},
+		{"somebody else's 200", 298, "", 1, 0, backoffBase},
+		{"another batch's 200", 297, "", 1, 0, backoffBase},
+		{"answer cut off", 296, "", 1, 0, backoffBase},
+		{"somebody else's 409", 410, "", 1, 0, setupRetry},
 		{"duplicate", 299, "", 0, 0, 0},
 		{"conflict", 409, "", 0, 1, 0},
 		{"invalid", 422, "", 0, 1, 0},
@@ -381,7 +400,8 @@ func TestV3SizeCapDeadLettersOldest(t *testing.T) {
 	}
 }
 
-func TestV3SpoolWriteFailureKeepsTraffic(t *testing.T) {
+// The disk does not take batches: they are sent from memory, with their ids.
+func TestV3DiskFailureSendsFromMemory(t *testing.T) {
 	fp := newFakePanel(t)
 	retry := 0
 	blocker := filepath.Join(t.TempDir(), "file")
@@ -393,17 +413,84 @@ func TestV3SpoolWriteFailureKeepsTraffic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	traffic := []UserTraffic{{UID: 1, Upload: 1, Download: 2}}
-	err = c.ReportUserTraffic(context.Background(), traffic)
-	var se *SpoolError
-	if !errors.As(err, &se) {
-		t.Fatalf("want a SpoolError, got %v", err)
+	base := time.Now()
+	c.now = func() time.Time { return base }
+	// The panel records the first batch, but its answer is lost.
+	fp.set(func(fp *fakePanel) { fp.statuses = []int{0} })
+	if err := c.ReportUserTraffic(context.Background(), []UserTraffic{{UID: 1, Upload: 1, Download: 2}}); err != nil {
+		t.Fatalf("a batch in memory is not an error: %v", err)
 	}
-	if keep := Undelivered(err, traffic); len(keep) != 1 || keep[0] != traffic[0] {
-		t.Fatalf("traffic that is not on disk must go back to the counters: %v", keep)
+	advance(c, time.Minute)
+	if err := c.ReportUserTraffic(context.Background(), []UserTraffic{{UID: 2, Upload: 3, Download: 4}}); err != nil {
+		t.Fatal(err)
 	}
-	if n := fp.count(pathV3Traffic); n != 0 {
-		t.Fatal("nothing may be sent without a spool file")
+	_, batches, _ := fp.snapshot()
+	if len(batches) != 3 || batches[0].BatchID != batches[1].BatchID || batches[2].Traffic[0].UserID != 2 {
+		t.Fatalf("a batch in memory must be resent with its id, then the next one: %+v", batches)
+	}
+	sp, _ := c.openSpool(false)
+	if items, _ := sp.List(); len(items) != 0 {
+		t.Fatalf("confirmed batches still waiting: %+v", items)
+	}
+}
+
+// A node that was off for longer than a week still sends what it has: the
+// panel knows whether it recorded the batch. It is set aside only when an hour
+// of trying did not work.
+func TestV3OldBatchIsTriedBeforeItExpires(t *testing.T) {
+	for _, panelWorks := range []bool{true, false} {
+		fp := newFakePanel(t)
+		c := newV3TestClient(t, fp.URL, conf.APIVersionV3)
+		sp, err := c.openSpool(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		it, err := sp.Add(spool.Batch{ID: "old-batch-0123456789", Traffic: []spool.Entry{{UserID: 1, U: 1, D: 1}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pending := filepath.Join(c.traffic.dir, "pending")
+		old := strings.Replace(it.Name, it.Name[:20], fmt.Sprintf("%020d", c.now().Add(-10*24*time.Hour).UnixNano()), 1)
+		if err := os.Rename(filepath.Join(pending, it.Name), filepath.Join(pending, old)); err != nil {
+			t.Fatal(err)
+		}
+		if !panelWorks {
+			fp.set(func(fp *fakePanel) { fp.statuses = []int{503, 503, 503} })
+		}
+		c.RetryPendingTraffic(context.Background())
+		if n := fp.count(pathV3Traffic); n != 1 {
+			t.Fatalf("the old batch must be tried, got %d posts", n)
+		}
+		left, dead := spoolFiles(t, c)
+		if panelWorks {
+			if len(left) != 0 || len(dead) != 0 {
+				t.Fatalf("pending %v dead %v", left, dead)
+			}
+			continue
+		}
+		if len(left) != 1 || len(dead) != 0 {
+			t.Fatalf("one failure must not set it aside: pending %v dead %v", left, dead)
+		}
+		advance(c, expireAfter+time.Minute)
+		c.RetryPendingTraffic(context.Background())
+		if left, dead := spoolFiles(t, c); len(left) != 0 || len(dead) != 1 {
+			t.Fatalf("after an hour it is set aside: pending %v dead %v", left, dead)
+		}
+	}
+}
+
+// NTP moving the system clock by weeks does not age a batch this process cut:
+// its age comes from Go's monotonic clock.
+func TestV3ClockStepDoesNotExpireBatches(t *testing.T) {
+	c := newV3TestClient(t, "http://127.0.0.1:1", conf.APIVersionV3)
+	advance(c, 2*time.Hour)
+	wrong := c.now().Add(-60 * 24 * time.Hour) // the file name says two months ago
+	c.traffic.cut = map[string]time.Time{"cut-here-0123456789": c.now().Add(-time.Minute)}
+	if age := c.batchAge(spool.Item{ID: "cut-here-0123456789", Created: wrong}); age != time.Minute {
+		t.Fatalf("age %v, want a minute", age)
+	}
+	if age := c.batchAge(spool.Item{ID: "from-an-earlier-run", Created: wrong}); age != 60*24*time.Hour {
+		t.Fatalf("age %v, want what the file says", age)
 	}
 }
 

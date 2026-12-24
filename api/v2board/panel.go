@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -50,6 +51,7 @@ type Client struct {
 
 	detect  detectState
 	traffic trafficState
+	started time.Time
 
 	now    func() time.Time
 	jitter func(time.Duration) time.Duration
@@ -73,6 +75,7 @@ func New(c *conf.NodeConfig) (*Client, error) {
 		UserList: &UserListBody{},
 		AliveMap: &AliveMap{},
 		now:      time.Now,
+		started:  time.Now(),
 		jitter:   defaultJitter,
 	}
 	p.traffic.dir = c.SpoolDir
@@ -159,11 +162,20 @@ func (c *Client) logger() *logrus.Entry {
 type redactingLogger struct{ token string }
 
 func (l *redactingLogger) clean(format string, v ...interface{}) string {
-	msg := strings.TrimSpace(fmt.Sprintf(format, v...))
-	if l.token != "" {
-		msg = strings.ReplaceAll(msg, l.token, "***")
+	return withoutToken(strings.TrimSpace(fmt.Sprintf(format, v...)), l.token)
+}
+
+// withoutToken takes the node token out of a text, also as it looks inside a
+// URL: a token with characters such as + or / is escaped there.
+func withoutToken(s, token string) string {
+	if token == "" {
+		return s
 	}
-	return msg
+	s = strings.ReplaceAll(s, token, "***")
+	for _, esc := range []string{url.QueryEscape(token), url.PathEscape(token)} {
+		s = strings.ReplaceAll(s, esc, "***")
+	}
+	return s
 }
 
 func (l *redactingLogger) Errorf(format string, v ...interface{}) {
@@ -191,17 +203,15 @@ func (c *Client) redact(err error) error {
 		return err
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, c.Token) {
+	clean := withoutToken(msg, c.Token)
+	if clean == msg {
 		return err
 	}
-	return &redactedError{msg: strings.ReplaceAll(msg, c.Token, "***"), err: err}
+	return &redactedError{msg: clean, err: err}
 }
 
 func (c *Client) redactString(s string) string {
-	if c.Token == "" {
-		return s
-	}
-	return strings.ReplaceAll(s, c.Token, "***")
+	return withoutToken(s, c.Token)
 }
 
 // StatusError is returned when the panel answers with a non-2xx status.
@@ -233,7 +243,11 @@ func (c *Client) checkStatus(path string, r *resty.Response) error {
 }
 
 func (c *Client) statusError(path string, code int, raw []byte) *StatusError {
-	body := strings.TrimSpace(string(raw))
+	// One line in the log, and no markup: an error page says nothing here.
+	body := strings.Join(strings.Fields(string(raw)), " ")
+	if strings.HasPrefix(body, "<") {
+		body = "(an HTML page)"
+	}
 	if len(body) > 200 {
 		body = body[:200] + "..."
 	}

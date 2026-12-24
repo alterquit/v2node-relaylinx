@@ -64,6 +64,7 @@ func newSlowPanel(t *testing.T, delay time.Duration, pushStatus int) *slowPanel 
 	sp := &slowPanel{delay: delay, pushStatus: pushStatus}
 	sp.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		answer := `{"data":true}`
 		sp.mu.Lock()
 		first := len(sp.ids)+sp.v1 == 0
 		switch r.URL.Path {
@@ -73,6 +74,7 @@ func newSlowPanel(t *testing.T, delay time.Duration, pushStatus int) *slowPanel 
 			}
 			_ = json.Unmarshal(body, &b)
 			sp.ids = append(sp.ids, b.BatchID)
+			answer = `{"data":{"batch_id":"` + b.BatchID + `","status":"accepted"}}`
 		case "/api/v1/server/UniProxy/push":
 			sp.v1++
 		default:
@@ -86,7 +88,7 @@ func newSlowPanel(t *testing.T, delay time.Duration, pushStatus int) *slowPanel 
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(sp.pushStatus)
-		_, _ = io.WriteString(w, `{"data":{"status":"accepted"}}`)
+		_, _ = io.WriteString(w, answer)
 	}))
 	t.Cleanup(sp.Close)
 	return sp

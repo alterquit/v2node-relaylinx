@@ -14,6 +14,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
+	"github.com/wyx2685/v2node/common/spool"
 	"github.com/wyx2685/v2node/conf"
 	"github.com/wyx2685/v2node/core"
 	"github.com/wyx2685/v2node/limiter"
@@ -177,6 +178,9 @@ func serverHandle(_ *cobra.Command, _ []string) {
 			case <-done:
 			case <-time.After(20 * time.Second):
 				log.Warn("Shutdown timed out")
+			}
+			if n := spool.Unsaved(); n > 0 {
+				log.Errorf("TRAFFIC NOT COUNTED: %d traffic batches were neither accepted by the panel nor written to disk and are lost with this process", n)
 			}
 			os.Exit(0)
 		case <-reloadCh:

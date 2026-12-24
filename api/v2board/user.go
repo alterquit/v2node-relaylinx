@@ -41,12 +41,7 @@ type AliveMap struct {
 // (HTTP 304). A changed list is always non-nil, even when it is empty, so the
 // caller can tell "no change" apart from "the panel removed every user".
 func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
-	v3 := c.useV3(ctx)
-	users, err := c.getUserList(ctx, v3)
-	if v3 && c.v3Gone(ctx, err) {
-		return c.getUserList(ctx, false)
-	}
-	return users, err
+	return callAPI(ctx, c, func(v3 bool) ([]UserInfo, error) { return c.getUserList(ctx, v3) })
 }
 
 func (c *Client) getUserList(ctx context.Context, v3 bool) ([]UserInfo, error) {
@@ -126,10 +121,16 @@ func (c *Client) getUserList(ctx context.Context, v3 bool) ([]UserInfo, error) {
 // than cancellation fail open (empty map) so a panel hiccup never blocks
 // users through the device limit.
 func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
-	v3 := c.useV3(ctx)
-	alive, failed, err := c.getUserAlive(ctx, v3)
-	if v3 && failed != nil && c.v3Gone(ctx, failed) {
-		alive, _, err = c.getUserAlive(ctx, false)
+	alive, err := callAPI(ctx, c, func(v3 bool) (map[int]int, error) {
+		alive, failed, err := c.getUserAlive(ctx, v3)
+		if err == nil && failed != nil {
+			return alive, failed
+		}
+		return alive, err
+	})
+	var failed *StatusError
+	if errors.As(err, &failed) {
+		return make(map[int]int), nil
 	}
 	return alive, err
 }
@@ -181,14 +182,13 @@ func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data *map[int][]stri
 	if data == nil {
 		return nil
 	}
-	if c.useV3(ctx) {
-		err := c.reportOnlineV3(ctx, *data)
-		if c.v3Gone(ctx, err) {
-			return c.reportOnlineV1(ctx, data)
+	_, err := callAPI(ctx, c, func(v3 bool) (struct{}, error) {
+		if v3 {
+			return struct{}{}, c.reportOnlineV3(ctx, *data)
 		}
-		return err
-	}
-	return c.reportOnlineV1(ctx, data)
+		return struct{}{}, c.reportOnlineV1(ctx, data)
+	})
+	return err
 }
 
 func (c *Client) reportOnlineV1(ctx context.Context, data *map[int][]string) error {

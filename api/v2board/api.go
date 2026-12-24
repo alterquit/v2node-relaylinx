@@ -20,8 +20,8 @@ type API interface {
 	// panel. On error, Undelivered says which part must go back into the
 	// counters.
 	ReportUserTraffic(ctx context.Context, traffic []UserTraffic) error
-	// RetryPendingTraffic resends traffic reports that are still waiting
-	// (the v3 spool). It sends nothing on v1/v2.
+	// RetryPendingTraffic resends traffic reports that are still waiting in
+	// the v3 spool. A node that never used v3 has none and sends nothing.
 	RetryPendingTraffic(ctx context.Context)
 	// ReportNodeOnlineUsers reports the IPs each user is online from.
 	ReportNodeOnlineUsers(ctx context.Context, data *map[int][]string) error

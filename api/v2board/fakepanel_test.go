@@ -22,6 +22,8 @@ type fakePanel struct {
 
 	mu         sync.Mutex
 	meta       string // "v3", "none" (200 without node-v3), "404", "500", "html"
+	broken     int    // every v3 route but meta answers this with a proxy's page (403, 502, or 200)
+	drain      bool   // the panel's drain mode: of the v3 routes only traffic is there
 	v3         bool   // v3 node routes exist
 	statuses   []int  // answers for the next traffic POSTs; 0 drops the connection; empty means 200
 	retryAfter string
@@ -130,7 +132,13 @@ func (fp *fakePanel) serve(w http.ResponseWriter, r *http.Request, body []byte) 
 }
 
 func (fp *fakePanel) serveV3(w http.ResponseWriter, r *http.Request, body []byte) int {
-	if !fp.v3 {
+	if fp.broken != 0 {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(fp.broken)
+		io.WriteString(w, "<html>not the panel</html>")
+		return fp.broken
+	}
+	if !fp.v3 || fp.drain && r.URL.Path != pathV3Traffic {
 		writeJSON(w, 404, `{"message":"Not Found"}`)
 		return 404
 	}
@@ -192,8 +200,20 @@ func (fp *fakePanel) serveV3(w http.ResponseWriter, r *http.Request, body []byte
 			}
 		case 200:
 			writeJSON(w, 200, `{"data":{"batch_id":"`+b.BatchID+`","status":"accepted","users":`+strconv.Itoa(len(b.Traffic))+`}}`)
-		case 202:
-			writeJSON(w, 202, `{"data":{"batch_id":"`+b.BatchID+`","status":"deferred","users":1}}`)
+		case 298: // a 200 that is not the panel's (a login page, a proxy)
+			w.Header().Set("Content-Type", "text/html")
+			io.WriteString(w, "<html>sign in to the network</html>")
+			status = 200
+		case 297: // the panel's answer to another batch
+			writeJSON(w, 200, `{"data":{"batch_id":"someone-elses-batch","status":"accepted"}}`)
+			status = 200
+		case 296: // the answer is cut off after the headers
+			w.Header().Set("Content-Length", "500")
+			io.WriteString(w, `{"data":{"batch_id":"`+b.BatchID+`","sta`)
+			status = 200
+		case 410:
+			writeJSON(w, 409, `{"message":"a proxy's conflict"}`)
+			status = 409
 		case 409:
 			v3Error(w, 409, "batch_conflict")
 		case 413:
