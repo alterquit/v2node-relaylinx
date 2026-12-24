@@ -32,8 +32,9 @@ go vet ./... && go test -race ./...
 ## Platform documentation (keep it current)
 
 The documentation for the whole platform (panel overlay, portal, apps, nodes)
-is the Claude Doc "Relaylinx Next documentation":
-https://claude.ai/artifact/EhstiL35Y2ykgZfurV7XxM
+is the Claude Doc "Relaylinx Next documentation" (private; the link is in the
+CLAUDE.md of relaylinx-panel and relaylinx-desktop, never here: this repository
+is public).
 
 Every time a feature or fix is merged or released, update it in the same piece
 of work: add a row at the top of Release notes (date, part, one line, where),
