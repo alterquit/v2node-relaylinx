@@ -66,6 +66,12 @@ type MirrorConn struct {
 	*sync.Mutex
 	net.Conn
 	Target net.Conn
+
+	// [v2node] While hold is set, what the client sends is kept in held and
+	// not passed to Target. See (*MirrorConn).release.
+	hold   bool
+	held   []byte
+	broken bool // reading from the client failed
 }
 
 func (c *MirrorConn) Read(b []byte) (int, error) {
@@ -74,12 +80,27 @@ func (c *MirrorConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
 	c.Lock() // calling c.Lock() before c.Target.Write(), to make sure that this goroutine has the priority to make the next move
 	if n != 0 {
-		c.Target.Write(b[:n])
+		if c.hold {
+			c.held = append(c.held, b[:n]...)
+		} else {
+			c.Target.Write(b[:n])
+		}
 	}
 	if err != nil {
+		c.broken = true
 		c.Target.Close()
 	}
 	return n, err
+}
+
+// release passes what was held to Target, and from now on everything at once.
+// [v2node]
+func (c *MirrorConn) release() {
+	c.hold = false
+	if len(c.held) != 0 {
+		c.Target.Write(c.held)
+		c.held = nil
+	}
 }
 
 func (c *MirrorConn) Write(b []byte) (int, error) {
@@ -158,6 +179,53 @@ func Value(vals ...byte) (value int) {
 	return
 }
 
+// [v2node] SECTION BEGIN: connections for other sites
+//
+// Upstream passes every connection it does not accept to config.Dest, whatever
+// site it asks for. When Dest is on a host shared with other sites (Cloudflare
+// and other CDNs, managed hosting), anybody can reach all of those sites
+// through this port: it is an open forwarder that costs traffic and lends out
+// the server's address. So only connections for one of config.ServerNames go
+// to Dest. Clients that sign in always send one of these names, so nothing
+// changes for them.
+
+type verdict int
+
+const (
+	// passOn: the client asked for one of our names. Dest answers, as upstream.
+	passOn verdict = iota
+	// answerOnly: not TLS (a plain HTTP request, noise). Dest gets the bytes
+	// read so far and answers them; what the client sends next is dropped, so
+	// nothing can be carried on over this connection.
+	answerOnly
+	// refuse: TLS for another name, for none, or unreadable. Dest gets nothing.
+	refuse
+)
+
+// judge decides where a connection goes once its Client Hello was read (hello
+// is nil when that failed). say is the alert to answer when it is refused.
+func judge(config *Config, hello *clientHelloMsg, held []byte) (v verdict, say alert) {
+	if hello == nil {
+		if len(held) != 0 && recordType(held[0]) != recordTypeHandshake {
+			return answerOnly, 0
+		}
+		return refuse, alertDecodeError
+	}
+	// Names are compared as a web server does: upper and lower case are the same.
+	if config.ServerNames[hello.serverName] || config.ServerNames[strings.ToLower(hello.serverName)] {
+		return passOn, 0
+	}
+	return refuse, alertUnrecognizedName
+}
+
+// alertRecord is what nginx with "ssl_reject_handshake on" answers: one fatal
+// alert, then the connection ends.
+func alertRecord(say alert) []byte {
+	return []byte{byte(recordTypeAlert), 3, 3, 0, 2, alertLevelError, byte(say)}
+}
+
+// [v2node] SECTION END
+
 // You MUST call `DetectPostHandshakeRecordsLens(config)` in advance manually
 // if you don't use REALITY's listener, e.g., Xray-core's RAW transport.
 func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
@@ -188,19 +256,22 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 
 	mutex := new(sync.Mutex)
 
+	mirror := &MirrorConn{
+		Mutex:  mutex,
+		Conn:   conn,
+		Target: target,
+		hold:   true, // [v2node] until the name in the Client Hello is known
+	}
 	hs := serverHandshakeStateTLS13{
 		c: &Conn{
-			conn: &MirrorConn{
-				Mutex:  mutex,
-				Conn:   conn,
-				Target: target,
-			},
+			conn:   mirror,
 			config: config,
 		},
 		ctx: context.Background(),
 	}
 
 	copying := false
+	where := passOn // [v2node] guarded by mutex
 
 	waitGroup := new(sync.WaitGroup)
 	waitGroup.Add(2)
@@ -209,6 +280,15 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 		for {
 			mutex.Lock()
 			hs.clientHello, _, err = hs.c.readClientHello(context.Background()) // TODO: Change some rules in this function.
+			var say alert
+			if where, say = judge(config, hs.clientHello, mirror.held); where == refuse {
+				if !copying && !mirror.broken {
+					conn.Write(alertRecord(say))
+				}
+				target.Close() // ends the other goroutine, which closes conn
+				break
+			}
+			mirror.release()
 			if copying || err != nil || hs.c.vers != VersionTLS13 || !config.ServerNames[hs.clientHello.serverName] {
 				break
 			}
@@ -282,12 +362,17 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 			}
 			break
 		}
+		to := where
 		mutex.Unlock()
-		if hs.c.conn != conn {
+		if hs.c.conn != conn && to != refuse {
 			if config.Show && hs.clientHello != nil {
 				fmt.Printf("REALITY remoteAddr: %v\tforwarded SNI: %v\n", remoteAddr, hs.clientHello.serverName)
 			}
-			_, err := io.Copy(target, NewRatelimitedConn(underlying, &config.LimitFallbackUpload))
+			var next io.Writer = target
+			if to == answerOnly {
+				next = io.Discard
+			}
+			_, err := io.Copy(next, NewRatelimitedConn(underlying, &config.LimitFallbackUpload))
 			// close target writer when received FIN (err==nil)
 			if err == nil {
 				targetWriterCloser, ok := target.(CloseWriteConn)
@@ -319,6 +404,12 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 				continue
 			}
 			mutex.Lock()
+			if where == refuse { // [v2node]
+				mutex.Unlock()
+				conn.Close()
+				waitGroup.Done()
+				return
+			}
 			s2cSaved = append(s2cSaved, buf[:n]...)
 			if hs.c.conn != conn {
 				copying = true // if the target already sent some data, just start bidirectional direct forwarding
@@ -474,7 +565,9 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 
 	conn.Close()
 	var failureReason string
-	if hs.clientHello == nil {
+	if where == refuse && hs.clientHello != nil {
+		failureReason = fmt.Sprintf("refused, server name mismatch: %q", hs.clientHello.serverName)
+	} else if hs.clientHello == nil {
 		failureReason = "failed to read client hello"
 	} else if hs.c.vers != VersionTLS13 {
 		failureReason = fmt.Sprintf("unsupported TLS version: %x", hs.c.vers)
