@@ -58,3 +58,20 @@ includes two upstream fixes the `wyx2685/REALITY` fork lacked (bounded probe
 handshakes, empty-SNI record detection), plus the fork's single compatibility
 patch: allow standalone X25519 key shares (clients that do not send an
 X25519MLKEM768 share, e.g. some mihomo versions).
+
+On top, directly in this tree (`tls.go`, marked `[v2node]`): **connections for other sites are refused.**
+Upstream passes every connection that does not sign in to the decoy (`dest`), whatever site it asks for. When
+the decoy sits on a host shared with other sites, such as Cloudflare, that makes the node an open forwarder to
+all of them. Here a connection reaches the decoy only when it asks for one of the node's own server names:
+
+| The visitor sends | Answer |
+|---|---|
+| TLS with one of the node's names, without a valid sign-in | The decoy's, as upstream |
+| TLS with another name or none | The alert `unrecognized_name`, byte for byte what nginx sends with `ssl_reject_handshake on`. The decoy gets nothing |
+| A TLS hello that cannot be read | The alert `decode_error`. The decoy gets nothing |
+| Not TLS, such as a plain HTTP request | The decoy's answer to the bytes read so far. Nothing sent after them is passed on |
+
+Clients that sign in always send one of the node's names, so nothing changes for them. What stays: whoever asks
+for the decoy's name can still use the decoy's site through the node, and on some shared hosts reach a neighbour
+by naming it only in the HTTP request. A decoy that is not on a shared host avoids that too.
+Covered by `test/reality`. When REALITY is updated, carry the marked parts over and run that test.

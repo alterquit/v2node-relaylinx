@@ -72,6 +72,17 @@ and tried again every minute; with no node left v2node exits, and systemd tries 
 
 ## 3. Security
 
+- **A REALITY node no longer forwards strangers to other sites** (v0.5.1).
+  Every connection that did not sign in went to the decoy's host, whatever
+  site it asked for. With a decoy on Cloudflare or another shared host the
+  node was an open forwarder to all of that host's sites: traffic the panel
+  does not count, sent from the node's address. Now a connection has to ask
+  for one of the node's own server names; others get the refusal an ordinary
+  nginx sends and nothing reaches the decoy. Customers notice nothing. See
+  `third_party/README.md`; tested in `test/reality`, with a real sign-in.
+  To check a node:
+  `openssl s_client -connect <address>:<port> -servername www.cloudflare.com </dev/null`
+  has to say `unrecognized name`, and must not show a certificate.
 - **Node token no longer leaks into logs.** It travels as a query parameter
   and Go's `url.Error` printed the full URL on every network error.
 - **Private keys written 0600** (ACME certificate key, ACME account key, self
