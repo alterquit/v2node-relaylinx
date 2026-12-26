@@ -40,6 +40,22 @@ empty. v0.5.0 does not read that folder.
 
 **Docker**: `/etc/v2node` must be a volume; it holds the reports that are not confirmed yet.
 
+## v0.5.1
+
+**Security: a VLESS + REALITY node no longer forwards strangers to other sites.** Before, every connection that
+did not sign in went to the decoy's host, whatever site it asked for. With a decoy on Cloudflare or another
+host that many sites share, anybody could use the node as an open forwarder to all of them: it cost traffic the
+panel does not count, and lent out the node's address. Now a connection has to ask for one of the node's own
+server names; others get the refusal an ordinary nginx sends, and nothing reaches the decoy.
+
+Customers notice nothing: no change in the panel, no new subscription. To check a node, from any computer:
+
+```
+openssl s_client -connect <address>:<port> -servername www.cloudflare.com </dev/null
+```
+
+It has to say `unrecognized name`, and must not show a certificate.
+
 ## v0.5.0
 
 Xray-core v26.11.9 (stable), traffic and reload fixes, hardened secrets and certificates. See
