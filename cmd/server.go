@@ -100,6 +100,7 @@ func startPprof(port int) {
 
 func serverHandle(_ *cobra.Command, _ []string) {
 	showVersion()
+	node.Version = version
 	log.SetFormatter(&log.TextFormatter{
 		DisableTimestamp: true,
 		DisableQuote:     true,
@@ -188,6 +189,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 					// manager restarts v2node from a clean state.
 					log.WithField("err", err).Fatal("重启失败")
 				}
+				node.ReloadFailed()
 				log.WithField("err", err).Error("重启失败，继续使用当前配置运行")
 				continue
 			}
@@ -197,6 +199,7 @@ func serverHandle(_ *cobra.Command, _ []string) {
 }
 
 func shutdown(nodes *node.Node, v2core *core.V2Core) {
+	node.Stopping()
 	if nodes != nil {
 		if err := nodes.Close(); err != nil {
 			log.WithField("err", err).Warn("Close nodes failed")

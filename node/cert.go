@@ -22,11 +22,13 @@ func (c *Controller) renewCertTask(_ context.Context) error {
 	l, err := NewLego(c.info.Common.CertInfo)
 	if err != nil {
 		log.WithField("tag", c.tag).Info("new lego error: ", err)
+		c.audit.event("cert_failed", nil)
 		return nil
 	}
 	err = l.RenewCert()
 	if err != nil {
 		log.WithField("tag", c.tag).Info("renew cert error: ", err)
+		c.audit.event("cert_failed", nil)
 		return nil
 	}
 	return nil

@@ -37,6 +37,11 @@ type Limiter struct {
 
 	oldUserOnline atomic.Pointer[sync.Map]    // Key: Ip, value: Uid (previous report window)
 	aliveList     atomic.Pointer[map[int]int] // Key: Uid, value: alive_ip (read-only snapshot)
+
+	// CountConns switches the count below on. Off unless the panel asks for
+	// connection records (node/audit.go).
+	CountConns atomic.Bool
+	conns      sync.Map // Key: Uid, value: *atomic.Int64, connections let through since TakeConns
 }
 
 // UserLimitInfo is treated as immutable once stored: updates store a copy.
@@ -151,7 +156,36 @@ func (l *Limiter) UpdateDynamicSpeedLimit(tag, uuid string, limit int, expire ti
 	return nil
 }
 
+// CheckLimit runs once for every connection of a user.
 func (l *Limiter) CheckLimit(taguuid string, ip string, noUDPsource bool) (DynamicBucket *rate.DynamicBucket, Reject bool) {
+	bucket, reject := l.checkLimit(taguuid, ip, noUDPsource)
+	if !reject && l.CountConns.Load() {
+		if v, ok := l.UserLimitInfo.Load(taguuid); ok {
+			uid := v.(*UserLimitInfo).UID
+			n, ok := l.conns.Load(uid)
+			if !ok {
+				n, _ = l.conns.LoadOrStore(uid, new(atomic.Int64))
+			}
+			n.(*atomic.Int64).Add(1)
+		}
+	}
+	return bucket, reject
+}
+
+// TakeConns returns how many connections each user (by id) made since the
+// last call. It knows nothing else about them.
+func (l *Limiter) TakeConns() map[int]int64 {
+	out := make(map[int]int64)
+	l.conns.Range(func(uid, n any) bool {
+		if c := n.(*atomic.Int64).Swap(0); c > 0 {
+			out[uid.(int)] = c
+		}
+		return true
+	})
+	return out
+}
+
+func (l *Limiter) checkLimit(taguuid string, ip string, noUDPsource bool) (DynamicBucket *rate.DynamicBucket, Reject bool) {
 	// check if ipv4 mapped ipv6
 	ip = strings.TrimPrefix(ip, "::ffff:")
 

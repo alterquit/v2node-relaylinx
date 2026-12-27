@@ -91,6 +91,27 @@ What this changes in practice:
   cloud metadata endpoints. Panel `default_out` routes with `finalRules` can
   allow specific ranges.
 
+## Audit records (for the panel's audit log)
+
+For a panel with the Relaylinx overlay and its audit log on. There is no setting on the node: it asks
+`/api/v3/meta` when it starts and every five minutes. Only when that lists `node-audit` does it send reports to
+`POST /api/v3/node/audit`; any other panel gets nothing, and the node keeps nothing.
+
+- **What the node did**: `node_started` (start or reload, protocol, port), `node_stopped`, `config_changed` (the
+  names of the settings, never their values), `reload_failed`, `panel_unreachable` (from the second failed poll,
+  with one word why) and `panel_recovered`, `cert_failed`, `records_dropped`.
+- **How much each customer used it**, only while the panel's `node_audit.connections` is true: customer id, hour,
+  number of connections, bytes up and down. Nothing else: no destination, no domain, no address of the customer,
+  no UUID. The types in `api/v2board/audit.go` are the whole of what is sent.
+
+The token goes in a header, never in the URL. A report keeps its id and content until the panel confirms it, and
+the panel counts an id once, so nothing is counted twice. Records wait in memory (300 events, 100,000 rows): a
+reload keeps them, a normal stop sends them, a crash loses what was not sent yet, about five minutes. Bytes belong
+to the hour in which they were reported, so up to one push interval can fall into the next hour.
+
+`Log.Access` stays `none` and `Log.Level` should be `warning` (what the install script writes): Xray's own log at
+`info`, or its access log, does hold customers' destinations. The audit records never do.
+
 ## 4. Build and CI
 
 - `Dockerfile`: Go 1.27.5, dependency layer cached, `-trimpath -s -w`,

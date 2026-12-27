@@ -72,6 +72,36 @@ read _ after <<<"$(state 201)"
 check "v2node exits on SIGTERM" '! kill -0 $VP 2>/dev/null'
 check "node token never appears in the log" '! grep -q "e2e-token" "$W/v2node.log"'
 check "traffic since the last push is flushed on exit ($((after-before)) bytes)" '[ $((after-before)) -ge 300000 ]'
+
+# 5. audit records (the mock asks for connections and refuses the first report)
+curl -s http://127.0.0.1:18080/state > "$W/state.json"
+audit() { python3 - "$W/state.json" "$1" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1])); reports = s["audit"]
+events = [(r["node"], e["code"], (e.get("detail") or {}).get("how")) for r in reports for e in r["data"]["events"]]
+used = {}
+for r in reports:
+    for c in r["data"]["connections"]:
+        u = used.setdefault(c["user_id"], [0, 0, 0]); u[0] += c["conns"]; u[1] += c["u"]; u[2] += c["d"]
+pushed = {}
+for p in s["pushes"]:
+    for uid, v in p["data"].items():
+        u = pushed.setdefault(int(uid), [0, 0]); u[0] += v[0]; u[1] += v[1]
+text = json.dumps(reports)
+ok = {
+    "events": all((n, "node_started", "start") in events and (n, "node_started", "reload") in events and (n, "node_stopped", None) in events for n in (1, 2)),
+    "traffic": bool(pushed) and all(used.get(uid, [0, 0, 0])[1:] == v for uid, v in pushed.items()),
+    "conns": used.get(101, [0])[0] >= 3 and used.get(201, [0])[0] >= 3,
+    "private": s["audit_bad"] == 0 and not any(x in text for x in ("127.0.0.1", "18090", "huge.bin", "b831381d", "ss-user-password", "e2e-token")),
+}[sys.argv[2]]
+if not ok: print(sys.argv[2], events, used, pushed)
+sys.exit(0 if ok else 1)
+PY
+}
+check "audit: start, reload and stop of both nodes" 'audit events'
+check "audit: the bytes per customer are those of the traffic reports" 'audit traffic'
+check "audit: connections are counted" 'audit conns'
+check "audit: no address, destination, UUID or token in a report" 'audit private'
 echo; echo "$pass passed, $fail failed"
 if [ $fail -ne 0 ]; then echo "--- v2node log (tail) ---"; tail -n 40 "$W/v2node.log"; fi
 [ $fail -eq 0 ]

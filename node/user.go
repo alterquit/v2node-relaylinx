@@ -29,6 +29,7 @@ func (c *Controller) pushUserTraffic(ctx context.Context, reportmin int) ([]pane
 	err := c.apiClient.ReportUserTraffic(ctx, userTraffic)
 	if err == nil {
 		log.WithField("tag", c.tag).Infof("Report %d users traffic", len(userTraffic))
+		c.audit.addTraffic(userTraffic)
 		return userTraffic, nil
 	}
 	if panel.RequestNotDelivered(err) {
@@ -36,6 +37,7 @@ func (c *Controller) pushUserTraffic(ctx context.Context, reportmin int) ([]pane
 		log.WithFields(log.Fields{"tag": c.tag, "err": err}).
 			Warnf("Report user traffic failed, keeping %d users' traffic for the next report", len(userTraffic))
 	} else {
+		c.audit.addTraffic(userTraffic) // it was used, whatever the panel counted
 		log.WithFields(log.Fields{"tag": c.tag, "err": err}).
 			Errorf("Report user traffic failed after sending; not resending %d users' traffic to avoid double counting", len(userTraffic))
 	}
@@ -52,6 +54,7 @@ func (c *Controller) flushUserTraffic(ctx context.Context) error {
 
 func (c *Controller) reportUserTrafficTask(ctx context.Context) (err error) {
 	reportmin, devicemin := c.reportThresholds()
+	c.audit.addConns(c.limiter.TakeConns())
 	userTraffic, err := c.pushUserTraffic(ctx, reportmin)
 	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 		return err

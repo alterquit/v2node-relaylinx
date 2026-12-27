@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -29,6 +30,9 @@ type Client struct {
 	responseBodyHash string
 	UserList         *UserListBody
 	AliveMap         *AliveMap
+
+	header     *resty.Client // for /api/v3 (audit.go)
+	headerOnce sync.Once
 }
 
 func New(c *conf.NodeConfig) (*Client, error) {

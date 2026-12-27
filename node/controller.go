@@ -25,6 +25,8 @@ type Controller struct {
 	nodeInfoMonitorPeriodic *task.Task
 	userReportPeriodic      *task.Task
 	renewCertPeriodic       *task.Task
+	auditPeriodic           *task.Task
+	audit                   *auditor
 }
 
 // NewController return a Node controller with default parameters.
@@ -33,6 +35,7 @@ func NewController(api *panel.Client, conf *conf.NodeConfig, info *panel.NodeInf
 		apiClient: api,
 		info:      info,
 		conf:      conf,
+		audit:     auditorFor(conf.APIHost, conf.NodeID),
 	}
 	return controller
 }
@@ -100,6 +103,8 @@ func (c *Controller) Start(x *core.V2Core) error {
 	}
 	log.WithField("tag", c.tag).Infof("Added %d new users", added)
 	c.info = node
+	c.audit.started(node)
+	c.limiter.CountConns.Store(c.audit.wantsConns())
 	c.startTasks(node)
 	return nil
 }
@@ -115,6 +120,9 @@ func (c *Controller) Close() error {
 	if c.renewCertPeriodic != nil {
 		c.renewCertPeriodic.Close()
 	}
+	if c.auditPeriodic != nil {
+		c.auditPeriodic.Close()
+	}
 	if c.server == nil {
 		return nil
 	}
@@ -123,10 +131,18 @@ func (c *Controller) Close() error {
 	// up to one push interval of traffic for all users.
 	if c.limiter != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if err := c.flushUserTraffic(ctx); err != nil {
-			log.WithField("tag", c.tag).WithError(err).Warn("Final traffic report failed")
+		flushErr := c.flushUserTraffic(ctx)
+		if flushErr != nil {
+			log.WithField("tag", c.tag).WithError(flushErr).Warn("Final traffic report failed")
 		}
 		cancel()
+		c.audit.addConns(c.limiter.TakeConns())
+		// On a reload the records stay in memory for the next controller.
+		if stopping.Load() && flushErr == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			c.audit.sync(ctx, c.apiClient)
+			cancel()
+		}
 	}
 	limiter.DeleteLimiter(c.tag)
 	err := c.server.DelNode(c.tag)

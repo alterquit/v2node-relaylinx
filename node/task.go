@@ -26,6 +26,14 @@ func (c *Controller) startTasks(node *panel.NodeInfo) {
 		Execute:  c.reportUserTrafficTask,
 		ReloadCh: c.server.ReloadCh,
 	}
+	// send audit records, when the panel takes them (first run asks it)
+	c.auditPeriodic = &task.Task{
+		Name:     "auditTask",
+		Interval: min(5*node.PushInterval, 5*time.Minute),
+		Execute:  c.auditTask,
+		ReloadCh: nil, // never a reason to restart the core
+	}
+	_ = c.auditPeriodic.Start(true)
 	log.WithField("tag", c.tag).Info("Start monitor node status")
 	// delay to start nodeInfoMonitor
 	_ = c.nodeInfoMonitorPeriodic.Start(false)
@@ -68,6 +76,9 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 	// get node info
 	newN, err := c.apiClient.GetNodeInfo(ctx)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			c.audit.panelFailed(err)
+		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
@@ -75,9 +86,12 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 			"tag": c.tag,
 			"err": err,
 		}).Error("Get node info failed")
+		c.audit.panelFailed(err)
 		return nil
 	}
+	c.audit.panelAnswered()
 	if newN != nil {
+		c.audit.configChanged(c.info, newN)
 		log.WithField("tag", c.tag).Info("Got new node info, reload")
 		if c.server.ReloadCh != nil {
 			select {
