@@ -75,11 +75,13 @@ machine_id() {
 
 # What the panel is told: no address, no key.
 report() {
-    local running=false restarts
+    local running=false restarts job
     systemctl is-active --quiet v2node && running=true
+    # A job file that a crash left broken is no job, or this server would never be heard of again.
+    job=$(jq -cs '.[0] | select((.id | type) == "string" and (.state | type) == "string")' "$STATE/job" 2>/dev/null)
     restarts=$(systemctl show -p NRestarts v2node 2>/dev/null | sed -n 's/^NRestarts=\([0-9]\{1,9\}\)$/\1/p')
     jq -nc --arg machine "$(machine_id)" --arg nodes "${nodes[*]}" --arg version "$(installed_version)" \
-        --argjson running "$running" --argjson restarts "${restarts:-0}" --argjson job "$(cat "$STATE/job" 2>/dev/null || echo null)" \
+        --argjson running "$running" --argjson restarts "${restarts:-0}" --argjson job "${job:-null}" \
         '{machine: $machine, nodes: ($nodes | split(" ") | map(tonumber)), version: $version, running: $running, restarts: $restarts}
          + (if $job == null then {} else {job: $job} end)'
 }

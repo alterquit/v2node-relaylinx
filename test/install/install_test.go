@@ -339,6 +339,24 @@ func TestUpdaterAfterAnInterruption(t *testing.T) {
 	}
 }
 
+// A power cut can leave the job file empty, cut off or full of zeros. The
+// server has to go on asking, and to take the next update.
+func TestUpdaterWithABrokenJobFile(t *testing.T) {
+	for _, file := range []string{``, `{"id":"5-1","sta`, `\0\0\0\0`, `[1]`} {
+		t.Run(file, func(t *testing.T) {
+			b := newBox(t)
+			b.release(binary("v9.0.0", true))
+			b.panel(3, "200", `{"data":{"version":"v9.0.0","job":"12-1"}}`)
+			out, ok := b.run(`mkdir -p /var/lib/v2node-updater; printf '` + file + `' > /var/lib/v2node-updater/job
+` + updater(2))
+			b.want(out, "v9.0.0")
+			if said := strings.Split(b.got("panel"), "\n"); !ok || strings.Contains(said[0], `"job"`) || !strings.Contains(b.got("job"), `"id":"12-1","state":"installed"`) {
+				t.Errorf("job: %s\n%s\n%s", b.got("job"), b.got("panel"), out)
+			}
+		})
+	}
+}
+
 func TestUpdaterIsNotSetUpWhenItCouldNotWork(t *testing.T) {
 	many := `{"log":{},"nodes":[{"apihost":"https://panel.example/","nodeid":"7","apikey":"a\"b"},{"ApiHost":"https://panel.example/","NodeID":3,"ApiKey":"a\"b"},{"ApiHost":"https://other.example","NodeID":9,"ApiKey":"k"}]}`
 	for name, c := range map[string]struct{ config, status, answer, want string }{
