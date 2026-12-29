@@ -1,11 +1,16 @@
 package task
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	log "github.com/sirupsen/logrus"
 )
 
 func TestTaskKeepsRunningAfterError(t *testing.T) {
@@ -112,5 +117,21 @@ func TestNoRunAfterClose(t *testing.T) {
 	tk.ExecuteWithTimeout()
 	if runs.Load() != 0 {
 		t.Fatal("a run started after Close")
+	}
+}
+
+func TestTimeoutIsLogged(t *testing.T) {
+	var out bytes.Buffer
+	old := log.StandardLogger().Out
+	log.SetOutput(&out)
+	defer log.SetOutput(old)
+	tk := &Task{Name: "sync", Interval: time.Minute, Execute: func(context.Context) error {
+		return fmt.Errorf("Get: %w", context.DeadlineExceeded) // the panel client's own timeout
+	}}
+	if err := tk.ExecuteWithTimeout(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "warning") || !strings.Contains(out.String(), "sync") {
+		t.Fatalf("a panel that does not answer leaves no trace: %q", out.String())
 	}
 }

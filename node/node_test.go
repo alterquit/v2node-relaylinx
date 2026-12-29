@@ -1,10 +1,16 @@
 package node
 
 import (
+	"bytes"
+	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
 	vCore "github.com/wyx2685/v2node/core"
 )
@@ -50,5 +56,26 @@ func TestRenewalDue(t *testing.T) {
 		if got := renewalDue(c.before, c.after, now); got != c.want {
 			t.Errorf("case %d: got %v want %v", i, got, c.want)
 		}
+	}
+}
+
+// The install script sets the log level to warning: a certificate that cannot
+// be renewed has to show there, or the first sign is that it has expired.
+func TestFailedRenewalIsLogged(t *testing.T) {
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "user"), 0o700)
+	os.WriteFile(filepath.Join(dir, "user", "user-a@b.c.json"), []byte("{"), 0o600) // fails before any request
+	var out bytes.Buffer
+	old, level := log.StandardLogger().Out, log.GetLevel()
+	log.SetOutput(&out)
+	log.SetLevel(log.WarnLevel)
+	defer func() { log.SetOutput(old); log.SetLevel(level) }()
+	c := &Controller{tag: "t", audit: newAuditor(), info: &panel.NodeInfo{Common: &panel.CommonNode{
+		CertInfo: &panel.CertInfo{CertMode: "dns", CertFile: filepath.Join(dir, "a.cer"), Email: "a@b.c"}}}}
+	if err := c.renewCertTask(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Renew certificate failed") {
+		t.Fatalf("nothing in the log: %q", out.String())
 	}
 }

@@ -118,7 +118,12 @@ func (t *Task) ExecuteWithTimeout() error {
 		return nil
 	case err := <-done:
 		t.timeouts = 0
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.Canceled) {
+			return nil
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			// Said here: callers pass a timeout on without logging it.
+			log.Warnf("Task %s: no answer in time, trying again at the next interval", t.Name)
 			return nil
 		}
 		return err
