@@ -167,14 +167,7 @@ func (c *Client) ReportUserTraffic(ctx context.Context, userTraffic []UserTraffi
 		}
 		return c.redact(err)
 	}
-	if err := c.checkStatus(path, r); err != nil {
-		return err
-	}
-	// A maintenance or parking page also comes with status 200.
-	if body := jsontext.Value(r.Body()); len(body) > 0 && !body.IsValid() {
-		return &notDeliveredError{fmt.Errorf("%s: the answer is not the panel's", path)}
-	}
-	return nil
+	return c.checkStatus(path, r)
 }
 
 func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data *map[int][]string) error {

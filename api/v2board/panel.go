@@ -189,8 +189,8 @@ type notDeliveredError struct{ error }
 func (e *notDeliveredError) Unwrap() error { return e.error }
 
 // RequestNotDelivered reports whether err means the panel certainly did not
-// process the request: it answered with an error status, something else
-// answered, or the connection could not be established. For other failures (for example a timeout after
+// process the request: it answered with an error status, or the connection
+// could not be established. For other failures (for example a timeout after
 // the request was sent) the panel may already have applied it.
 func RequestNotDelivered(err error) bool {
 	if err == nil {
