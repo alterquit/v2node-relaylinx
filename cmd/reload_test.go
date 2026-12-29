@@ -229,6 +229,19 @@ func TestReloadKeepsHoldOfOpenConnections(t *testing.T) {
 	}
 }
 
+// One empty list says little (a fault in the panel): the next sync decides.
+func TestReloadWithAnEmptyUserList(t *testing.T) {
+	n := startTestNode(t)
+	_, ended := n.download(t, uuidA)
+	n.change(func() { n.users = []panel.UserInfo{} })
+	if err := reload(n.config, &n.nodes, &n.core); err != nil {
+		t.Fatal(err)
+	}
+	if wasCut(ended) {
+		t.Error("the customer was disconnected")
+	}
+}
+
 // The panel takes its time with the last report. What the customers use
 // meanwhile must not go missing.
 func TestStopReportsEverything(t *testing.T) {

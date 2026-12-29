@@ -112,7 +112,9 @@ func (c *Controller) Start(x *core.V2Core) error {
 		log.WithField("tag", c.tag).WithError(err).Warn("Some users could not be added")
 		c.userList = withoutFailed(c.userList, err)
 	}
-	c.server.DropOthers(c.tag, c.userList)
+	if len(c.userList) > 0 { // one empty list says little, see emptyLists
+		c.server.DropOthers(c.tag, c.userList)
+	}
 	log.WithField("tag", c.tag).Infof("Added %d new users", added)
 	c.info = node
 	c.audit.started(node)
