@@ -105,13 +105,25 @@ type DefaultDispatcher struct {
 	policy       policy.Manager
 	stats        stats.Manager
 	fdns         dns.FakeDNSEngine
-	Counter      sync.Map
-	linkManagers sync.Map // map[string]*LinkManager
+	Counter      *sync.Map
+	linkManagers *sync.Map // map[string]*LinkManager
+}
+
+func NewDispatcher() *DefaultDispatcher {
+	return &DefaultDispatcher{Counter: new(sync.Map), linkManagers: new(sync.Map)}
+}
+
+// Continue lets d carry on for the dispatcher it replaces in a reload. The
+// connections of the old core stay open and keep running through it; with one
+// set of counters and links they are still reported, and closed when their
+// user is removed. Call it before d has an inbound.
+func (d *DefaultDispatcher) Continue(old *DefaultDispatcher) {
+	d.Counter, d.linkManagers = old.Counter, old.linkManagers
 }
 
 func init() {
 	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		d := new(DefaultDispatcher)
+		d := NewDispatcher()
 		if err := core.RequireFeatures(ctx, func(om outbound.Manager, router routing.Router, pm policy.Manager, sm stats.Manager, dc dns.Client) error {
 			core.OptionalFeatures(ctx, func(fdns dns.FakeDNSEngine) {
 				d.fdns = fdns
@@ -206,7 +218,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			common.Interrupt(inboundLink.Reader)
 			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		writer, active := d.trackLink(user, nil, uplinkWriter, outboundLink.Reader, inboundLink.Reader)
+		writer, active := d.trackLink(user.Email, nil, uplinkWriter, outboundLink.Reader, inboundLink.Reader)
 		if !active {
 			common.Close(outboundLink.Writer)
 			common.Close(inboundLink.Writer)
@@ -374,7 +386,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			common.Interrupt(outbound.Reader)
 			return errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		writer, active := d.trackLink(user, sessionInbound.Conn, outbound.Writer, outbound.Reader)
+		writer, active := d.trackLink(user.Email, sessionInbound.Conn, outbound.Writer, outbound.Reader)
 		if !active {
 			common.Close(outbound.Writer)
 			common.Interrupt(outbound.Reader)

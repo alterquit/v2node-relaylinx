@@ -35,6 +35,7 @@ type V2Core struct {
 	ihm        inbound.Manager
 	ohm        outbound.Manager
 	dispatcher *dispatcher.DefaultDispatcher
+	before     *dispatcher.DefaultDispatcher // of the core this one replaces
 }
 
 type UserMap struct {
@@ -57,6 +58,13 @@ func New(config *conf.Conf) *V2Core {
 	return core
 }
 
+// Continue makes v carry on for the running core it is going to replace in a
+// reload: the connections that are open, their traffic and what is still to be
+// reported pass to v. Call it before old is closed and before v starts.
+func (v *V2Core) Continue(old *V2Core) {
+	v.users, v.before = old.users, old.dispatcher
+}
+
 func (v *V2Core) Start(infos []*panel.NodeInfo) error {
 	v.access.Lock()
 	defer v.access.Unlock()
@@ -71,6 +79,10 @@ func (v *V2Core) Start(infos []*panel.NodeInfo) error {
 	v.ihm = v.Server.GetFeature(inbound.ManagerType()).(inbound.Manager)
 	v.ohm = v.Server.GetFeature(outbound.ManagerType()).(outbound.Manager)
 	v.dispatcher = v.Server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
+	if v.before != nil {
+		v.dispatcher.Continue(v.before)
+		v.before = nil
+	}
 	return nil
 }
 

@@ -237,6 +237,8 @@ func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 		return fmt.Errorf("fetch node info: %w", err)
 	}
 
+	newCore := core.New(newConf)
+	newCore.Continue(*v2core)
 	if err := (*nodes).Close(); err != nil {
 		log.WithField("err", err).Warn("Close nodes failed")
 	}
@@ -245,7 +247,6 @@ func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 	}
 	applyLogConfig(newConf)
 
-	newCore := core.New(newConf)
 	// Reattach reload channel
 	newCore.ReloadCh = oldReloadCh
 	if err := newCore.Start(newNodes.NodeInfos); err != nil {

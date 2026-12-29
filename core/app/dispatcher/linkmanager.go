@@ -8,7 +8,6 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/proxy"
 )
 
@@ -48,17 +47,15 @@ func (w *ManagedWriter) Close() error {
 // connections are closed by UnregisterUser instead of lingering until they
 // go idle.
 type LinkManager struct {
-	user   *protocol.MemoryUser
 	links  map[*ManagedWriter][]buf.Reader
 	mu     sync.Mutex
 	closed bool
 }
 
-func (d *DefaultDispatcher) RegisterUser(user *protocol.MemoryUser) {
-	manager := &LinkManager{user: user}
-	if old, ok := d.linkManagers.Swap(user.Email, manager); ok {
-		old.(*LinkManager).CloseAll()
-	}
+// RegisterUser lets the user open links. One who is known already keeps theirs:
+// after a reload they still run through the core before.
+func (d *DefaultDispatcher) RegisterUser(email string) {
+	d.linkManagers.LoadOrStore(email, &LinkManager{})
 }
 
 func (d *DefaultDispatcher) UnregisterUser(email string) {
@@ -72,15 +69,15 @@ func (d *DefaultDispatcher) UnregisterUser(email string) {
 // has them). It returns false when the user is no longer registered (removed,
 // or replaced by a newer account object with the same email), in which case
 // the caller must drop the link.
-func (d *DefaultDispatcher) trackLink(user *protocol.MemoryUser, conn net.Conn, writer buf.Writer, readers ...buf.Reader) (buf.Writer, bool) {
-	value, ok := d.linkManagers.Load(user.Email)
+func (d *DefaultDispatcher) trackLink(email string, conn net.Conn, writer buf.Writer, readers ...buf.Reader) (buf.Writer, bool) {
+	value, ok := d.linkManagers.Load(email)
 	if !ok {
 		return writer, false
 	}
 	manager := value.(*LinkManager)
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
-	if manager.closed || manager.user != user {
+	if manager.closed {
 		return writer, false
 	}
 	if manager.links == nil {

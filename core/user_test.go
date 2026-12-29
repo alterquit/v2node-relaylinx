@@ -11,7 +11,7 @@ import (
 func newTestCore() *V2Core {
 	return &V2Core{
 		users:      &UserMap{uidMap: map[string]int{}},
-		dispatcher: &dispatcher.DefaultDispatcher{},
+		dispatcher: dispatcher.NewDispatcher(),
 	}
 }
 

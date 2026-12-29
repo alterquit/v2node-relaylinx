@@ -47,7 +47,6 @@ func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo
 	if err != nil {
 		return fmt.Errorf("get user manager error: %s", err)
 	}
-	tc := vc.dispatcher.TrafficCounter(tag)
 	vc.users.mapLock.Lock()
 	defer vc.users.mapLock.Unlock()
 	var errs []error
@@ -60,15 +59,35 @@ func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo
 			// Keep going: one stale user must not block removing the rest.
 			errs = append(errs, fmt.Errorf("remove %s: %w", users[i].Uuid, err))
 		}
-		vc.dispatcher.UnregisterUser(user)
-		if _, used := tc.Counters.Load(user); used {
-			// The counter and the user's id stay until a report finds nothing new.
-			vc.users.removedLocked(user)
-		} else {
-			delete(vc.users.uidMap, user)
-		}
+		vc.dropLocked(tag, user)
 	}
 	return errors.Join(errs...)
+}
+
+// DropOthers closes the connections of users who are not in the list: those
+// from before a reload whose user the panel removed meanwhile.
+func (vc *V2Core) DropOthers(tag string, users []panel.UserInfo) {
+	stay := make(map[string]struct{}, len(users))
+	for i := range users {
+		stay[format.UserTag(tag, users[i].Uuid)] = struct{}{}
+	}
+	vc.users.mapLock.Lock()
+	defer vc.users.mapLock.Unlock()
+	for user := range vc.users.uidMap {
+		if _, ok := stay[user]; !ok && strings.HasPrefix(user, format.UserTag(tag, "")) {
+			vc.dropLocked(tag, user)
+		}
+	}
+}
+
+func (vc *V2Core) dropLocked(tag, user string) {
+	vc.dispatcher.UnregisterUser(user)
+	if _, used := vc.dispatcher.TrafficCounter(tag).Counters.Load(user); used {
+		// The counter and the user's id stay until a report finds nothing new.
+		vc.users.removedLocked(user)
+	} else {
+		delete(vc.users.uidMap, user)
+	}
 }
 
 // GetUserTrafficSlice drains the counters of users above the report threshold
@@ -219,7 +238,7 @@ func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 		}
 		v.users.uidMap[u.Email] = p.Users[i].Id
 		delete(v.users.removed, u.Email)
-		v.dispatcher.RegisterUser(mUser)
+		v.dispatcher.RegisterUser(u.Email)
 		added++
 	}
 	if len(failed.Failed) > 0 {
