@@ -38,7 +38,7 @@ func newBox(t *testing.T) *box {
 		t.Skip("needs root and unshare")
 	}
 	b := &box{t: t, serve: t.TempDir(), result: t.TempDir()}
-	for _, name := range []string{"install.sh", "v2node.sh"} {
+	for _, name := range []string{"install.sh", "v2node.sh", "updater.sh"} {
 		data, err := os.ReadFile(filepath.Join("..", "..", "script", name))
 		if err != nil {
 			t.Fatal(err)
@@ -220,5 +220,167 @@ bash install.sh --api-host https://panel.example --node-id 3 --api-key k`)
 	if !ok || b.got("version") != "v2node v9.0.0" || b.got("state") != "running" || b.got("mode") != "600" ||
 		!strings.Contains(b.got("config.json"), `"NodeID": 3`) {
 		t.Errorf("not installed: %q %q\n%s", b.got("version"), b.got("state"), out)
+	}
+}
+
+// updater sets the updater up on the machine of run and lets it ask n times.
+func updater(n int) string {
+	return `bash "$SCRIPTS/updater.sh" install || exit 9
+cat /etc/systemd/system/v2node-updater.* > "$RESULT/units"
+stat -c %a /usr/local/bin/v2node-updater > "$RESULT/updater-mode"
+code=0
+for i in $(seq ` + fmt.Sprint(n) + `); do
+	/usr/local/bin/v2node-updater run || code=$?
+done
+cp /var/lib/v2node-updater/job "$RESULT/job" 2>/dev/null
+stat -c %a /var/lib/v2node-updater/id /usr/local/v2node > "$RESULT/modes"
+exit $code`
+}
+
+func (b *box) panel(n int, status, answer string) {
+	b.file(fmt.Sprintf("panel.%d", n), []byte(status+"\n"+answer))
+}
+
+func TestUpdaterInstallsWhatThePanelSays(t *testing.T) {
+	b := newBox(t)
+	b.release(binary("v9.0.0", true))
+	b.panel(2, "200", `{"data":{"version":"v9.0.0","job":"12-1"}}`) // 1 is the question of "install"
+	out, ok := b.run(updater(2))
+	b.want(out, "v9.0.0")
+	said := strings.Split(b.got("panel"), "\n")
+	if !ok || len(said) != 5 {
+		t.Fatalf("asked %d times:\n%s\n%s", len(said), b.got("panel"), out)
+	}
+	for i, want := range []string{
+		`"nodes":[1],"version":"v1.0.0","running":true,"restarts":2}`,
+		`"version":"v1.0.0"`,
+		`"version":"v1.0.0","running":true,"restarts":2,"job":{"id":"12-1","state":"installing"}}`,
+		`"version":"v9.0.0","running":true,"restarts":2,"job":{"id":"12-1","state":"installed"}}`,
+		`"version":"v9.0.0","running":true,"restarts":2,"job":{"id":"12-1","state":"installed"}}`,
+	} {
+		if !strings.Contains(said[i], want) || said[i][:48] != said[0][:48] {
+			t.Errorf("question %d: %s\nwant %s", i, said[i], want)
+		}
+	}
+	if !strings.Contains(b.got("curl"), "/v9.0.0/script/install.sh") {
+		t.Errorf("not the script of that version:\n%s", b.got("curl"))
+	}
+	if strings.Contains(b.got("curl-args"), "keep-me") || strings.Contains(b.got("panel"), "keep-me") || !strings.Contains(b.got("curl-config"), `header = "Authorization: Bearer keep-me"`) {
+		t.Errorf("the key belongs in curl's config only:\n%s", b.got("curl-args"))
+	}
+	if b.got("modes") != "600\n755" || b.got("updater-mode") != "755" {
+		t.Errorf("modes: %q %q", b.got("modes"), b.got("updater-mode"))
+	}
+	if u := b.got("units"); !strings.Contains(u, "ExecStart=/usr/local/bin/v2node-updater run") || !strings.Contains(u, "OnUnitInactiveSec=60") || !strings.Contains(b.got("systemctl"), "enable v2node-updater.timer") {
+		t.Errorf("units:\n%s", u)
+	}
+}
+
+func TestUpdaterThatFailsSaysSoAndTriesOnce(t *testing.T) {
+	cases := map[string]struct {
+		prepare func(b *box)
+		want    string
+	}{
+		"does not start":                 {func(b *box) { b.release(binary("v9.0.0", false)) }, `"reason":"install","detail":"已恢复原来的版本并正在运行：v2node v1.0.0"`},
+		"no such release":                {func(b *box) {}, `"reason":"install","detail":"原有的 v2node 没有改动"`},
+		"another version in the package": {func(b *box) { b.release(binary("v1.0.0", true)) }, `"reason":"install"`},
+		"no script":                      {func(b *box) { os.Remove(filepath.Join(b.serve, "install.sh")) }, `"reason":"download"`},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			b := newBox(t)
+			c.prepare(b)
+			b.panel(2, "200", `{"data":{"version":"v9.0.0","job":"12-1"}}`)
+			b.panel(5, "200", `{"data":{"version":"v9.0.0","job":"12-1"}}`) // a panel that lost the report
+			out, ok := b.run(updater(2))
+			b.want(out, "v1.0.0")
+			if ok || !strings.Contains(b.got("job"), `"id":"12-1","state":"failed",`+c.want) {
+				t.Errorf("job: %s\n%s", b.got("job"), out)
+			}
+			if n := strings.Count(b.got("curl"), "/v9.0.0/script/install.sh"); n != 1 {
+				t.Errorf("tried %d times", n)
+			}
+		})
+	}
+}
+
+// The panel can't make a server run anything but a newer published version.
+func TestUpdaterRefuses(t *testing.T) {
+	for name, answer := range map[string]string{
+		"an older version": `{"data":{"version":"v0.9.0","job":"1-1"}}`,
+		"the same version": `{"data":{"version":"v1.0.0","job":"1-1"}}`,
+		"a branch":         `{"data":{"version":"main","job":"1-1"}}`,
+		"a path":           `{"data":{"version":"v9.0.0/../../x","job":"1-1"}}`,
+		"a command":        `{"data":{"version":"v9.0.0;id","job":"1-1"}}`,
+		"two lines":        `{"data":{"version":"v9.0.0\nid","job":"1-1"}}`,
+		"an odd job":       `{"data":{"version":"v9.0.0","job":"$(id)"}}`,
+		"a web page":       `<html></html>`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBox(t)
+			b.release(binary("v9.0.0", true))
+			b.panel(2, "200", answer)
+			out, _ := b.run(updater(1))
+			b.want(out, "v1.0.0")
+			if strings.Contains(b.got("curl"), "script/install.sh") {
+				t.Errorf("fetched an installer:\n%s", b.got("curl"))
+			}
+		})
+	}
+}
+
+func TestUpdaterAfterAnInterruption(t *testing.T) {
+	b := newBox(t)
+	out, _ := b.run(`mkdir -p /var/lib/v2node-updater; echo '{"id":"5-1","state":"installing"}' > /var/lib/v2node-updater/job
+` + updater(1))
+	b.want(out, "v1.0.0")
+	if !strings.Contains(b.got("job"), `"id":"5-1","state":"failed","reason":"interrupted"`) || !strings.Contains(b.got("panel"), "interrupted") {
+		t.Errorf("job: %s\n%s", b.got("job"), out)
+	}
+}
+
+func TestUpdaterIsNotSetUpWhenItCouldNotWork(t *testing.T) {
+	many := `{"log":{},"nodes":[{"apihost":"https://panel.example/","nodeid":"7","apikey":"a\"b"},{"ApiHost":"https://panel.example/","NodeID":3,"ApiKey":"a\"b"},{"ApiHost":"https://other.example","NodeID":9,"ApiKey":"k"}]}`
+	for name, c := range map[string]struct{ config, status, answer, want string }{
+		"wrong key":        {config, "401", `{"error":{"code":"unauthorized"}}`, "不接受"},
+		"not switched on":  {config, "404", `{"message":""}`, "没有开启"},
+		"node not found":   {config, "404", `{"error":{"code":"node_not_found"}}`, "没有节点 1"},
+		"panel broken":     {config, "502", `<html>`, "HTTP 502"},
+		"plain http":       {strings.Replace(config, "https", "http", 1), "200", `{"data":{}}`, "不是 https"},
+		"no nodes":         {`{"Nodes":[]}`, "200", `{"data":{}}`, "没有节点"},
+		"not JSON":         {`{"Nodes":`, "200", `{"data":{}}`, "读不懂"},
+		"first is deleted": {many, "404", `{"error":{"code":"node_not_found"}}`, "节点 3 7"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBox(t)
+			b.panel(1, c.status, c.answer)
+			b.file("config", []byte(c.config))
+			out, ok := b.run(`cp "$SERVE/config" /etc/v2node/config.json
+bash "$SCRIPTS/updater.sh" install; code=$?
+ls /usr/local/bin/v2node-updater /etc/systemd/system/v2node-updater.timer > "$RESULT/set-up" 2>/dev/null
+echo '` + config + `' > /etc/v2node/config.json
+exit $code`)
+			good := name == "first is deleted" // node 3 is not there, 7 answers
+			if ok != good || !strings.Contains(out, c.want) || (b.got("set-up") != "") != good {
+				t.Errorf("code ok=%v, set up: %q\n%s", ok, b.got("set-up"), out)
+			}
+			if good && (!strings.Contains(b.got("curl-args"), "X-Node-Id: 7") || !strings.Contains(b.got("curl-config"), `Bearer a\"b"`) || !strings.Contains(b.got("panel"), `"nodes":[3,7]`)) {
+				t.Errorf("%s\n%s\n%s", b.got("curl-args"), b.got("curl-config"), b.got("panel"))
+			}
+		})
+	}
+}
+
+func TestUpdaterGoesWithV2node(t *testing.T) {
+	b := newBox(t)
+	b.release(binary("v9.0.0", true))
+	// An update by hand brings the updater of main, and only where there is one.
+	out, _ := b.run(`/usr/bin/v2node update; ls /usr/local/bin/v2node-updater 2>/dev/null > "$RESULT/before"
+bash "$SCRIPTS/updater.sh" install; echo '# old' > /usr/local/bin/v2node-updater; /usr/bin/v2node update v9.0.0
+cp /usr/local/bin/v2node-updater "$RESULT/updater"
+/usr/local/bin/v2node-updater uninstall; ls -d /usr/local/bin/v2node-updater* /var/lib/v2node-updater /etc/systemd/system/v2node-updater* > "$RESULT/after" 2>/dev/null`)
+	b.want(out, "v9.0.0")
+	if b.got("before") != "" || !strings.Contains(b.got("updater"), "ask_panel") || b.got("after") != "" {
+		t.Errorf("before %q, after %q\n%s", b.got("before"), b.got("after"), out)
 	}
 }

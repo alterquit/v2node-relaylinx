@@ -484,6 +484,16 @@ EOF
         echo -e "${red}下载管理脚本失败${plain}"
     fi
 
+    # 已安装更新程序（script/updater.sh）的服务器，一并更新它
+    if [[ -f /usr/local/bin/v2node-updater ]]; then
+        if curl -fLs -o /usr/local/bin/v2node-updater.new https://raw.githubusercontent.com/${REPO}/main/script/updater.sh && bash -n /usr/local/bin/v2node-updater.new; then
+            chmod 755 /usr/local/bin/v2node-updater.new
+            mv -f /usr/local/bin/v2node-updater.new /usr/local/bin/v2node-updater
+        else
+            rm -f /usr/local/bin/v2node-updater.new
+        fi
+    fi
+
     rm -rf "$OLD_DIR"
     cd "$cur_dir"
     # 只删除这个脚本自己，不碰当前目录里其他软件的 install.sh

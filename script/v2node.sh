@@ -196,6 +196,8 @@ uninstall() {
         systemctl daemon-reload
         systemctl reset-failed
     fi
+    # 更新程序（script/updater.sh）没有 v2node 就没有用处
+    [[ -x /usr/local/bin/v2node-updater ]] && /usr/local/bin/v2node-updater uninstall
     rm /etc/v2node/ -rf
     rm /usr/local/v2node/ -rf
 
