@@ -126,8 +126,9 @@ the panel counts an id once, so nothing is counted twice. Records wait in memory
 reload keeps them, a normal stop sends them, a crash loses what was not sent yet, about five minutes. Bytes belong
 to the hour in which they were reported, so up to one push interval can fall into the next hour.
 
-`Log.Access` stays `none` and `Log.Level` should be `warning` (what the install script writes): Xray's own log at
-`info`, or its access log, does hold customers' destinations. The audit records never do.
+Customers' destinations are in Xray's access log (`Log.Access`, which stays `none`) and in its own log at `Log.Level`
+`debug`: use that for a test, not on a node with customers. At `info`, also the level of a config without one, only
+v2node's own lines are written, and Xray's from `warning` up. The audit records never hold a destination.
 
 ## 4. Build and CI
 

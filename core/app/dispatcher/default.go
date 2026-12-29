@@ -211,12 +211,12 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			sessionInbound.Source.Address.IP().String(),
 			sessionInbound.Source.Network == net.Network_TCP)
 		if reject {
-			errors.LogInfo(ctx, "Limited ", user.Email, " by conn or ip")
+			errors.LogInfo(ctx, "refused by the device limit")
 			common.Close(outboundLink.Writer)
 			common.Close(inboundLink.Writer)
 			common.Interrupt(outboundLink.Reader)
 			common.Interrupt(inboundLink.Reader)
-			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
+			return nil, nil, nil, errors.New("refused by the device limit")
 		}
 		writer, active := d.trackLink(user.Email, nil, uplinkWriter, outboundLink.Reader, inboundLink.Reader)
 		if !active {
@@ -381,10 +381,10 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			sessionInbound.Source.Address.IP().String(),
 			sessionInbound.Source.Network == net.Network_TCP)
 		if reject {
-			errors.LogInfo(ctx, "Limited ", user.Email, " by conn or ip")
+			errors.LogInfo(ctx, "refused by the device limit")
 			common.Close(outbound.Writer)
 			common.Interrupt(outbound.Reader)
-			return errors.New("Limited ", user.Email, " by conn or ip")
+			return errors.New("refused by the device limit")
 		}
 		writer, active := d.trackLink(user.Email, sessionInbound.Conn, outbound.Writer, outbound.Reader)
 		if !active {

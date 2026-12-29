@@ -29,7 +29,8 @@ measurable cost. Covered by `core/splice_test.go`; carry the marked part over wh
 
 Also directly in this tree (`proxy/freedom/freedom.go`, marked `[v2node]`): **AnyTLS and TUIC customers cannot reach
 the node's own network either.** Upstream blocks loopback and private addresses by default for a list of protocols,
-and these two, which come from the fork, were not on it. Covered by `core/private_test.go`.
+and these two, which come from the fork, were not on it. The log line of such a refusal, which names the destination,
+is at `info` instead of `warning`. Covered by `core/private_test.go` and `core/log_test.go`.
 
 Deliberately **not** carried over from `wyx2685/xray-core`:
 

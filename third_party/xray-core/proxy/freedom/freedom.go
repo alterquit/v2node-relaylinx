@@ -76,7 +76,7 @@ func init() {
 		action:   RuleAction_Block,
 		network:  allNetworks,
 		ip:       geodata.GetPrivateIPMatcher(),
-		logLevel: log.Severity_Warning.Enum(),
+		logLevel: log.Severity_Info.Enum(), // [v2node] was a warning, and names the destination
 	}
 
 	defaultBlockAllRule = &FinalRule{

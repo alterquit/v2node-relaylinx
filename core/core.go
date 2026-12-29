@@ -124,10 +124,22 @@ func (v *V2Core) Close() error {
 	return err
 }
 
+// coreLogLevel is the level of Xray's own log. At "info" it writes several
+// lines for every connection, with the site the customer opens. "info" is also
+// what a config without a level gets, and is meant for what the node says
+// about itself, so only "debug" asks for those lines.
+func coreLogLevel(level string) string {
+	switch level {
+	case "", "info":
+		return "warning"
+	}
+	return level
+}
+
 func getCore(c *conf.Conf, infos []*panel.NodeInfo) (*core.Instance, error) {
 	// Log Config
 	coreLogConfig := &coreConf.LogConfig{
-		LogLevel:  c.LogConfig.Level,
+		LogLevel:  coreLogLevel(c.LogConfig.Level),
 		AccessLog: c.LogConfig.Access,
 		ErrorLog:  c.LogConfig.Output,
 	}
