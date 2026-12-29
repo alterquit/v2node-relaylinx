@@ -88,6 +88,8 @@ report() {
 
 # Tells the panel and sets answer. The key is given to curl through a pipe: a
 # command line can be read by everybody on the server.
+# head: curl before 8.4 reads an answer without a length for as long as it
+# comes, --max-filesize or not, and it would all end up in memory here.
 ask_panel() {
     local body id reply code quoted
     body=$(report) || { problem="无法整理要发送的内容"; return 1; }
@@ -96,7 +98,7 @@ ask_panel() {
     for id in "${nodes[@]}"; do
         reply=$(curl -sS --max-time 20 --max-filesize 65536 -w '\n%{http_code}' -A v2node-updater \
             -K <(printf 'header = "Authorization: Bearer %s"\n' "$quoted") -H "X-Node-Id: $id" -H 'X-Node-Type: v2node' \
-            -H 'Content-Type: application/json' -H 'Accept: application/json' --data-binary "$body" "$host/api/v3/node/update" 2>&1)
+            -H 'Content-Type: application/json' -H 'Accept: application/json' --data-binary "$body" "$host/api/v3/node/update" 2>&1 | head -c 65536)
         code=${reply##*$'\n'}
         answer=${reply%$'\n'*}
         case "$code" in
@@ -107,7 +109,8 @@ ask_panel() {
                  [[ "$(jq -r '.error.code // ""' <<< "$answer" 2>/dev/null)" == node_not_found ]] || { problem="面板没有开启节点程序更新功能"; return 1; }
                  problem="面板里没有节点 ${nodes[*]}" ;;
             000 | "") problem="连不上面板：$(head -n1 <<< "$answer" | cut -c1-200)"; return 1 ;;
-            *) problem="面板回答 HTTP ${code}"; return 1 ;;
+            [0-9][0-9][0-9]) problem="面板回答 HTTP ${code}"; return 1 ;;
+            *) problem="面板的回答看不懂"; return 1 ;; # cut off
         esac
     done
     return 1

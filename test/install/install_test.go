@@ -307,14 +307,15 @@ func TestUpdaterThatFailsSaysSoAndTriesOnce(t *testing.T) {
 // The panel can't make a server run anything but a newer published version.
 func TestUpdaterRefuses(t *testing.T) {
 	for name, answer := range map[string]string{
-		"an older version": `{"data":{"version":"v0.9.0","job":"1-1"}}`,
-		"the same version": `{"data":{"version":"v1.0.0","job":"1-1"}}`,
-		"a branch":         `{"data":{"version":"main","job":"1-1"}}`,
-		"a path":           `{"data":{"version":"v9.0.0/../../x","job":"1-1"}}`,
-		"a command":        `{"data":{"version":"v9.0.0;id","job":"1-1"}}`,
-		"two lines":        `{"data":{"version":"v9.0.0\nid","job":"1-1"}}`,
-		"an odd job":       `{"data":{"version":"v9.0.0","job":"$(id)"}}`,
-		"a web page":       `<html></html>`,
+		"an older version":  `{"data":{"version":"v0.9.0","job":"1-1"}}`,
+		"the same version":  `{"data":{"version":"v1.0.0","job":"1-1"}}`,
+		"a branch":          `{"data":{"version":"main","job":"1-1"}}`,
+		"a path":            `{"data":{"version":"v9.0.0/../../x","job":"1-1"}}`,
+		"a command":         `{"data":{"version":"v9.0.0;id","job":"1-1"}}`,
+		"two lines":         `{"data":{"version":"v9.0.0\nid","job":"1-1"}}`,
+		"an odd job":        `{"data":{"version":"v9.0.0","job":"$(id)"}}`,
+		"a web page":        `<html></html>`,
+		"an endless answer": `{"data":{"version":"v9.0.0","job":"1-1","x":"` + strings.Repeat("x", 1<<20) + `"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := newBox(t)
