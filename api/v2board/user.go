@@ -2,7 +2,6 @@ package panel
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -114,8 +113,10 @@ func (c *Client) GetUserAlive(ctx context.Context) (map[int]int, error) {
 		ForceContentType("application/json").
 		Get(path)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
+		// Only when the caller gave up. The client's own timeout also reads as
+		// DeadlineExceeded, and that is a hiccup of the panel.
+		if ctx.Err() != nil {
+			return nil, c.redact(err)
 		}
 		return make(map[int]int), nil
 	}

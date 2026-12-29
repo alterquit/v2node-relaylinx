@@ -46,6 +46,7 @@ What this changes in practice:
 | Missing `base_config` panicked; a body that failed to parse was cached as "unchanged" and never retried. | Defaults (60 s, minimum 5 s) and the hash/ETag are only stored after a successful parse. |
 | A customer at the device limit was refused on their own device: after it had been quiet for one report window, after every reload or restart of the node, and when another customer behind the same address connected first. The panel's count is up to four minutes old and holds the addresses this node reported itself. | A device's own address no longer counts against it, addresses are kept per customer and across reloads, and after a start of the process the limit waits four minutes, until the panel's count holds nothing from before it. A new device over the limit is refused as before. |
 | When a customer's speed limit was lifted, connections that were open kept the old speed until they ended. | They get the new speed at the next sync, like any other change of the limit. |
+| When the list of online counts timed out, a change of the user list read just before it was lost for good (the panel answers "unchanged" from then on): a customer who had paid could not connect and one who had expired stayed. A start or reload at that moment ended the process, with the node token in the log. | A slow list of online counts only lifts the device limits until the next poll; the users are taken over whatever happens to it. |
 
 ## 3. Security
 

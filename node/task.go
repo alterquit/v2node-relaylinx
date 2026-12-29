@@ -122,14 +122,12 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 	// get user alive
 	newA, err := c.apiClient.GetUserAlive(ctx)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return err
-		}
 		log.WithFields(log.Fields{
 			"tag": c.tag,
 			"err": err,
 		}).Error("Get alive list failed")
-		return nil
+		// Go on: the panel answers "unchanged" to the next request for the
+		// users, so a list that is not taken over now is lost.
 	}
 
 	// update alive list
