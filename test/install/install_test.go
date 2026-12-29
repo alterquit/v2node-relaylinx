@@ -340,6 +340,17 @@ func TestUpdaterAfterAnInterruption(t *testing.T) {
 	}
 }
 
+// The old version is moved away, the new one is not there yet, and the power goes.
+func TestUpdaterPutsTheOldVersionBack(t *testing.T) {
+	b := newBox(t)
+	out, _ := b.run(`mkdir -p /var/lib/v2node-updater; echo '{"id":"5-1","state":"installing"}' > /var/lib/v2node-updater/job
+cp "$SCRIPTS/updater.sh" /root/u; mv /usr/local/v2node /usr/local/v2node.old; echo auto-restart > /etc/state; bash /root/u run`)
+	b.want(out, "v1.0.0")
+	if !strings.Contains(b.got("panel"), `"version":"v1.0.0","running":true,"restarts":2,"job":{"id":"5-1","state":"failed","reason":"interrupted"`) {
+		t.Errorf("%s\n%s", b.got("panel"), out)
+	}
+}
+
 // A power cut can leave the job file empty, cut off or full of zeros. The
 // server has to go on asking, and to take the next update.
 func TestUpdaterWithABrokenJobFile(t *testing.T) {

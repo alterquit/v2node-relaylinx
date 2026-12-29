@@ -159,6 +159,10 @@ run() {
     # Nobody else runs, so an update that is still "installing" was cut off.
     if [[ "$(jq -r '.state' "$STATE/job" 2>/dev/null)" == installing ]]; then
         job "$(jq -r '.id' "$STATE/job")" failed interrupted ""
+        # Cut off by a reboot between the two renames of install.sh: nothing would run here any more.
+        if [[ ! -e "$APP" && -x /usr/local/v2node.old/v2node ]]; then
+            rm -rf /usr/local/v2node && mv /usr/local/v2node.old /usr/local/v2node && systemctl restart v2node
+        fi
     fi
     ask_panel || die "$problem"
     version=$(jq -r '.data.version // ""' <<< "$answer")
