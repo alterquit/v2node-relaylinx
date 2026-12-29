@@ -218,9 +218,10 @@ func (e *fatalReloadError) Error() string { return e.err.Error() }
 func (e *fatalReloadError) Unwrap() error { return e.err }
 
 // reload rebuilds the core and nodes from the config file. Everything that
-// can fail without side effects (parsing the config, fetching node info from
-// the panel) happens before the running instance is stopped, so a typo in
-// the config or a panel outage no longer takes a working node down.
+// can fail without side effects (parsing the config, fetching node info and
+// users from the panel, building the core from them) happens before the
+// running instance is stopped, so a typo in the config or in the panel, or a
+// panel outage, no longer takes a working node down.
 func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 	// Preserve old reload channel so new core continues to receive signals
 	var oldReloadCh chan struct{}
@@ -238,6 +239,9 @@ func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 	}
 
 	newCore := core.New(newConf)
+	if err := newCore.Prepare(newNodes.NodeInfos); err != nil {
+		return err
+	}
 	newCore.Continue(*v2core)
 	if err := (*nodes).Handover(newNodes); err != nil {
 		log.WithField("err", err).Warn("Close nodes failed")

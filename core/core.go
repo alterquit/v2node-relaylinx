@@ -65,7 +65,17 @@ func (v *V2Core) Continue(old *V2Core) {
 	v.users, v.before = old.users, old.dispatcher
 }
 
-func (v *V2Core) Start(infos []*panel.NodeInfo) error {
+// Prepare builds everything from the panel's settings that can be wrong in
+// them, so that a reload finds out while the running core is still there.
+func (v *V2Core) Prepare(infos []*panel.NodeInfo) error {
+	for _, info := range infos {
+		if info.Security == panel.Tls {
+			continue // needs the certificate, which the node gets when it starts
+		}
+		if _, err := buildInbound(info, info.Tag); err != nil {
+			return fmt.Errorf("node %s: %w", info.Tag, err)
+		}
+	}
 	v.access.Lock()
 	defer v.access.Unlock()
 	server, err := getCore(v.Config, infos)
@@ -73,6 +83,19 @@ func (v *V2Core) Start(infos []*panel.NodeInfo) error {
 		return err
 	}
 	v.Server = server
+	return nil
+}
+
+func (v *V2Core) Start(infos []*panel.NodeInfo) error {
+	v.access.Lock()
+	defer v.access.Unlock()
+	if v.Server == nil {
+		server, err := getCore(v.Config, infos)
+		if err != nil {
+			return err
+		}
+		v.Server = server
+	}
 	if err := v.Server.Start(); err != nil {
 		return err
 	}

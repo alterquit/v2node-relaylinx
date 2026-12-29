@@ -31,6 +31,9 @@ func New(nodes []conf.NodeConfig) (*Node, error) {
 			return nil, err
 		}
 		n.controllers[i] = NewController(p, &node, info)
+		if err := n.controllers[i].fetchUsers(context.Background()); err != nil {
+			return nil, err
+		}
 		n.NodeInfos[i] = info
 	}
 	return n, nil

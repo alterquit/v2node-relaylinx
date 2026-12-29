@@ -41,6 +41,23 @@ func NewController(api *panel.Client, conf *conf.NodeConfig, info *panel.NodeInf
 	return controller
 }
 
+// fetchUsers gets what Start needs from the panel, which can be slow or fail.
+func (c *Controller) fetchUsers(ctx context.Context) (err error) {
+	users, err := c.apiClient.GetUserList(ctx)
+	if err != nil {
+		return fmt.Errorf("get user list error: %w", err)
+	}
+	c.aliveMap, err = c.apiClient.GetUserAlive(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get user alive list: %w", err)
+	}
+	if users == nil {
+		users = []panel.UserInfo{}
+	}
+	c.userList = users
+	return nil
+}
+
 // Start implement the Start() function of the service interface
 func (c *Controller) Start(x *core.V2Core) error {
 	// Init Core
@@ -55,22 +72,15 @@ func (c *Controller) Start(x *core.V2Core) error {
 		}
 		node = c.info
 	}
-	// Update user
-	c.userList, err = c.apiClient.GetUserList(context.Background())
-	if err != nil {
-		return fmt.Errorf("get user list error: %s", err)
-	}
 	if c.userList == nil {
-		c.userList = []panel.UserInfo{}
+		if err = c.fetchUsers(context.Background()); err != nil {
+			return err
+		}
 	}
 	if len(c.userList) == 0 {
 		// Start anyway: users assigned later are picked up by the next sync,
 		// instead of the service failing and restarting in a loop.
 		log.WithField("tag", node.Tag).Warn("Panel returned no users for this node yet")
-	}
-	c.aliveMap, err = c.apiClient.GetUserAlive(context.Background())
-	if err != nil {
-		return fmt.Errorf("failed to get user alive list: %s", err)
 	}
 	c.tag = node.Tag
 

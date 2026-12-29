@@ -36,6 +36,7 @@ type testPanel struct {
 	mu       sync.Mutex
 	port     int
 	route    string // the default outbound
+	blocked  string // a domain rule
 	users    []panel.UserInfo
 	broken   string        // a path that answers with 500
 	slowPush time.Duration // before a report is counted
@@ -64,7 +65,8 @@ func (p *testPanel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/api/v2/server/config":
 		json.NewEncoder(w).Encode(map[string]any{"protocol": "vless", "listen_ip": "127.0.0.1", "server_port": p.port, "network": "tcp",
-			"routes": []any{map[string]any{"id": 1, "action": "default_out", "action_value": p.route}}})
+			"routes": []any{map[string]any{"id": 2, "action": "block", "match": []string{p.blocked}},
+				map[string]any{"id": 1, "action": "default_out", "action_value": p.route}}})
 	case "/api/v1/server/UniProxy/user":
 		json.NewEncoder(w).Encode(map[string]any{"users": p.users})
 	case "/api/v1/server/UniProxy/push":
@@ -122,10 +124,11 @@ func startTestNode(t *testing.T) *testNode {
 	}
 	free.Close()
 	n := &testNode{site: site.Addr().(*net.TCPAddr).Port, testPanel: &testPanel{
-		port:  free.Addr().(*net.TCPAddr).Port,
-		route: `{"tag":"direct","protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["127.0.0.1/32"]}]}}`,
-		users: []panel.UserInfo{{Id: 1, Uuid: uuidA}, {Id: 2, Uuid: uuidB}},
-		up:    map[int]int64{}, down: map[int]int64{},
+		port:    free.Addr().(*net.TCPAddr).Port,
+		route:   `{"tag":"direct","protocol":"freedom","settings":{"finalRules":[{"action":"allow","ip":["127.0.0.1/32"]}]}}`,
+		users:   []panel.UserInfo{{Id: 1, Uuid: uuidA}, {Id: 2, Uuid: uuidB}},
+		blocked: "domain:blocked.test",
+		up:      map[int]int64{}, down: map[int]int64{},
 	}}
 	srv := httptest.NewServer(n.testPanel)
 	t.Cleanup(srv.Close)
@@ -253,6 +256,36 @@ func TestStopReportsEverything(t *testing.T) {
 			if got := n.reported(1); got < a.Load() {
 				t.Errorf("A has %d bytes, reported are %d", a.Load(), got)
 			}
+		})
+	}
+}
+
+// What the new core needs has to be there and be right before the running one
+// is stopped: otherwise the process ends, and the node is down for as long as
+// the panel is.
+func TestFailedReloadLeavesTheNodeRunning(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		spoil func(*testNode)
+	}{
+		{"no user list", func(n *testNode) { n.broken = "/user" }},
+		{"a rule the core refuses", func(n *testNode) { n.blocked = "geosite:nowhere" }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			n := startTestNode(t)
+			_, ended := n.download(t, uuidA)
+			n.change(func() { tt.spoil(n) })
+			err := reload(n.config, &n.nodes, &n.core)
+			var fatal *fatalReloadError
+			if err == nil || errors.As(err, &fatal) {
+				t.Fatalf("reload = %v, want an error the node survives", err)
+			}
+			select {
+			case <-ended:
+				t.Error("the customer was disconnected")
+			default:
+			}
+			n.download(t, uuidB)
 		})
 	}
 }
