@@ -86,6 +86,13 @@ What this changes in practice:
   systemd unit gets `NoNewPrivileges`, `PrivateTmp` and kernel/cgroup
   protections plus `ExecReload`, and the third-party install counter
   (`api.v-50.me`, which learned every node's IP) is removed.
+- An update no longer takes a working node down. The old script deleted the
+  installed version first, so a failed download left a node that could not
+  start again. Now the new version is downloaded, checked and tried
+  (`v2node version`) beside the old one; only then are they swapped. If the
+  new one does not stay up for 15 seconds, the old one and its service file
+  come back. A failed update says so and exits with 1. Tested in
+  `test/install` (needs root and `unshare`; skipped otherwise).
 - `v2node.sh`: no more `wget --no-check-certificate` for a script run as root;
   URLs point at `main` (the repo has no `master` branch).
 - Note: Xray v26.11.9's freedom outbound blocks private and loopback

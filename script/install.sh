@@ -256,9 +256,8 @@ EOF
             systemctl restart v2node
         fi
         sleep 2
-        check_status
         echo -e ""
-        if [[ $? == 0 ]]; then
+        if check_status; then
             echo -e "${green}v2node 重启成功${plain}"
         else
             echo -e "${red}v2node 可能启动失败，请使用 v2node log 查看日志信息${plain}"
@@ -293,42 +292,97 @@ download_and_verify() {
     return 0
 }
 
+# 新版本先放在 NEW_DIR，确认可用后才替换 APP_DIR；旧版本留在 OLD_DIR，直到新版本运行正常
+APP_DIR=/usr/local/v2node
+NEW_DIR=/usr/local/v2node.new
+OLD_DIR=/usr/local/v2node.old
+if [[ x"${release}" == x"alpine" ]]; then
+    UNIT_FILE=/etc/init.d/v2node
+else
+    UNIT_FILE=/etc/systemd/system/v2node.service
+fi
+
+# 替换之前出错：什么都没有改动，正在运行的 v2node 不受影响
+give_up() {
+    echo -e "${red}$1${plain}"
+    rm -rf "$NEW_DIR" /etc/v2node/geoip.dat.new /etc/v2node/geosite.dat.new
+    if [[ -f "$APP_DIR/v2node" ]]; then
+        echo -e "${yellow}原有的 v2node 没有改动${plain}"
+    fi
+    exit 1
+}
+
+restart_service() {
+    if [[ x"${release}" == x"alpine" ]]; then
+        service v2node restart
+    else
+        systemctl daemon-reload
+        systemctl restart v2node
+    fi
+}
+
+# 启动失败的 v2node 会退出并等待自动重启，所以连续观察 15 秒
+stays_up() {
+    local i
+    for ((i = 0; i < 15; i++)); do
+        sleep 1
+        check_status || return 1
+    done
+    return 0
+}
+
+roll_back() {
+    rm -rf "$APP_DIR"
+    mv "$OLD_DIR" "$APP_DIR"
+    [[ -f "$APP_DIR/service.bak" ]] && mv -f "$APP_DIR/service.bak" "$UNIT_FILE"
+    restart_service
+}
+
 install_v2node() {
     local version_param="$1"
-    if [[ -e /usr/local/v2node/ ]]; then
-        rm -rf /usr/local/v2node/
-    fi
-
-    mkdir /usr/local/v2node/ -p
-    cd /usr/local/v2node/
+    rm -rf "$NEW_DIR"
+    mkdir -p "$NEW_DIR" /etc/v2node || give_up "无法创建目录，请检查磁盘空间"
+    cd "$NEW_DIR" || give_up "无法进入 $NEW_DIR"
 
     if  [[ -z "$version_param" ]] ; then
         last_version=$(curl -Ls "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
         if [[ ! -n "$last_version" ]]; then
-            echo -e "${red}检测 v2node 版本失败，可能是超出 Github API 限制，请稍后再试，或手动指定 v2node 版本安装${plain}"
-            exit 1
+            give_up "检测 v2node 版本失败，可能是超出 Github API 限制，请稍后再试，或手动指定 v2node 版本安装"
         fi
         echo -e "${green}检测到最新版本：${last_version}，开始安装...${plain}"
         url="https://github.com/${REPO}/releases/download/${last_version}/v2node-linux-${arch}.zip"
-        if ! download_and_verify "$url" /usr/local/v2node/v2node-linux.zip; then
-            echo -e "${red}下载 v2node 失败，请确保你的服务器能够下载 Github 的文件${plain}"
-            exit 1
+        if ! download_and_verify "$url" "$NEW_DIR/v2node-linux.zip"; then
+            give_up "下载 v2node 失败，请确保你的服务器能够下载 Github 的文件，并且磁盘空间充足"
         fi
     else
         last_version="v${version_param#v}"
         url="https://github.com/${REPO}/releases/download/${last_version}/v2node-linux-${arch}.zip"
-        if ! download_and_verify "$url" /usr/local/v2node/v2node-linux.zip; then
-            echo -e "${red}下载 v2node $1 失败，请确保此版本存在${plain}"
-            exit 1
+        if ! download_and_verify "$url" "$NEW_DIR/v2node-linux.zip"; then
+            give_up "下载 v2node $1 失败，请确保此版本存在，并且磁盘空间充足"
         fi
     fi
 
-    unzip v2node-linux.zip
+    unzip -q v2node-linux.zip || give_up "解压失败，请检查磁盘空间"
     rm v2node-linux.zip -f
     chmod +x v2node
-    mkdir /etc/v2node/ -p
-    cp geoip.dat /etc/v2node/
-    cp geosite.dat /etc/v2node/
+    if ! ./v2node version >/dev/null 2>&1; then
+        give_up "下载的 v2node 无法在这台机器上运行（系统架构 $(uname -m)）"
+    fi
+    cp geoip.dat /etc/v2node/geoip.dat.new && cp geosite.dat /etc/v2node/geosite.dat.new || give_up "复制 geo 文件失败，请检查磁盘空间"
+
+    # 从这里开始替换。正在运行的进程不受影响，直到重启服务
+    local was_running=false
+    check_status && was_running=true
+    mv -f /etc/v2node/geoip.dat.new /etc/v2node/geoip.dat
+    mv -f /etc/v2node/geosite.dat.new /etc/v2node/geosite.dat
+    if [[ -e "$APP_DIR" ]]; then
+        rm -rf "$OLD_DIR"
+        mv "$APP_DIR" "$OLD_DIR" || give_up "无法移动 $APP_DIR"
+        [[ -f "$UNIT_FILE" ]] && cp -p "$UNIT_FILE" "$OLD_DIR/service.bak"
+    fi
+    mv "$NEW_DIR" "$APP_DIR"
+    cd "$APP_DIR" || exit 1
+
     if [[ x"${release}" == x"alpine" ]]; then
         rm /etc/init.d/v2node -f
         cat <<EOF > /etc/init.d/v2node
@@ -386,7 +440,6 @@ LockPersonality=true
 WantedBy=multi-user.target
 EOF
         systemctl daemon-reload
-        systemctl stop v2node
         systemctl enable v2node
         echo -e "${green}v2node ${last_version}${plain} 安装完成，已设置开机自启"
     fi
@@ -403,16 +456,19 @@ EOF
             first_install=true
         fi
     else
-        if [[ x"${release}" == x"alpine" ]]; then
-            service v2node start
-        else
-            systemctl start v2node
-        fi
-        sleep 2
-        check_status
+        restart_service
         echo -e ""
-        if [[ $? == 0 ]]; then
+        if stays_up; then
             echo -e "${green}v2node 重启成功${plain}"
+        elif [[ "$was_running" == true && -f "$OLD_DIR/v2node" ]]; then
+            echo -e "${red}v2node ${last_version} 启动失败，正在恢复原来的版本...${plain}"
+            roll_back
+            if stays_up; then
+                echo -e "${yellow}已恢复原来的版本并正在运行：$("$APP_DIR/v2node" version 2>/dev/null | head -n1)${plain}"
+            else
+                echo -e "${red}原来的版本也没有启动，请使用 v2node log 查看日志信息${plain}"
+            fi
+            exit 1
         else
             echo -e "${red}v2node 可能启动失败，请使用 v2node log 查看日志信息${plain}"
         fi
@@ -428,8 +484,10 @@ EOF
         echo -e "${red}下载管理脚本失败${plain}"
     fi
 
-    cd $cur_dir
-    rm -f install.sh
+    rm -rf "$OLD_DIR"
+    cd "$cur_dir"
+    # 只删除这个脚本自己，不碰当前目录里其他软件的 install.sh
+    [[ "$(basename "$0")" == "install.sh" ]] && rm -f "$0"
     echo "------------------------------------------"
     echo -e "管理脚本使用方法: "
     echo "------------------------------------------"

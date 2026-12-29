@@ -109,8 +109,23 @@ before_show_menu() {
     show_menu
 }
 
+# 先完整下载再运行：下载失败时 `bash <(curl ...)` 运行的是空脚本，会被当作成功
+run_installer() {
+    local script ret
+    script=$(mktemp) || return 1
+    if ! curl -fLs -o "$script" "https://raw.githubusercontent.com/${REPO}/main/script/install.sh" || [[ ! -s "$script" ]]; then
+        rm -f "$script"
+        echo -e "${red}下载安装脚本失败，请检查本机能否连接 Github。v2node 没有改动${plain}"
+        return 1
+    fi
+    bash "$script" "$@"
+    ret=$?
+    rm -f "$script"
+    return $ret
+}
+
 install() {
-    bash <(curl -fLs https://raw.githubusercontent.com/${REPO}/main/script/install.sh)
+    run_installer
     if [[ $? == 0 ]]; then
         if [[ $# == 0 ]]; then
             start
@@ -126,11 +141,13 @@ update() {
     else
         version=$2
     fi
-    bash <(curl -fLs https://raw.githubusercontent.com/${REPO}/main/script/install.sh) $version
+    run_installer $version
     if [[ $? == 0 ]]; then
         echo -e "${green}更新完成，已自动重启 v2node，请使用 v2node log 查看运行日志${plain}"
         exit
     fi
+    echo -e "${red}更新没有完成${plain}"
+    [[ $# == 0 ]] || exit 1
 
     if [[ $# == 0 ]]; then
         before_show_menu
@@ -310,13 +327,15 @@ show_log() {
 }
 
 update_shell() {
-    wget -O /usr/bin/v2node -N https://raw.githubusercontent.com/${REPO}/main/script/v2node.sh
-    if [[ $? != 0 ]]; then
+    # 不直接写入 /usr/bin/v2node：下载失败会把它清空
+    if ! curl -fLs -o /usr/bin/v2node.new "https://raw.githubusercontent.com/${REPO}/main/script/v2node.sh" || [[ ! -s /usr/bin/v2node.new ]]; then
+        rm -f /usr/bin/v2node.new
         echo ""
         echo -e "${red}下载脚本失败，请检查本机能否连接 Github${plain}"
         before_show_menu
     else
-        chmod +x /usr/bin/v2node
+        chmod +x /usr/bin/v2node.new
+        mv -f /usr/bin/v2node.new /usr/bin/v2node
         echo -e "${green}升级脚本成功，请重新运行脚本${plain}" && exit 0
     fi
 }
@@ -446,6 +465,8 @@ generate_v2node_config() {
     ]
 }
 EOF
+        # 配置文件包含节点通讯密钥，仅 root 可读
+        chmod 600 /etc/v2node/config.json
         echo -e "${green}V2node 配置文件生成完成,正在重新启动服务${plain}"
         if [[ x"${release}" == x"alpine" ]]; then
             service v2node restart
@@ -453,9 +474,8 @@ EOF
             systemctl restart v2node
         fi
         sleep 2
-        check_status
         echo -e ""
-        if [[ $? == 0 ]]; then
+        if check_status; then
             echo -e "${green}v2node 重启成功${plain}"
         else
             echo -e "${red}v2node 可能启动失败，请使用 v2node log 查看日志信息${plain}"
