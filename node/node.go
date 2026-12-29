@@ -49,14 +49,29 @@ func (n *Node) Start(nodes []conf.NodeConfig, core *core.V2Core) error {
 	return nil
 }
 
-func (n *Node) Close() error {
+// Close stops every node.
+func (n *Node) Close() error { return n.Handover(nil) }
+
+// Handover stops every node for next, which takes over in a reload. Only the
+// nodes that are not in next lose their connections.
+func (n *Node) Handover(next *Node) error {
+	goesOn := map[string]bool{}
+	if next != nil {
+		for _, info := range next.NodeInfos {
+			goesOn[info.Tag] = true
+		}
+	}
 	var errs []error
 	for _, c := range n.controllers {
 		if c == nil {
 			continue
 		}
 		// Keep closing the others so each one still reports its traffic.
-		if err := c.Close(); err != nil {
+		end := c.Close
+		if goesOn[c.tag] {
+			end = c.Handover
+		}
+		if err := end(); err != nil {
 			log.Errorf("close controller failed: %v", err)
 			errs = append(errs, err)
 		}

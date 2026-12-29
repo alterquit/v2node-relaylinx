@@ -11,6 +11,7 @@ import (
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/wyx2685/v2node/common/counter"
 	"github.com/wyx2685/v2node/common/format"
+	"github.com/wyx2685/v2node/core/app/dispatcher"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/infra/conf"
@@ -78,6 +79,20 @@ func (vc *V2Core) DropOthers(tag string, users []panel.UserInfo) {
 			vc.dropLocked(tag, user)
 		}
 	}
+}
+
+// EndConnections closes every connection of the node and waits until the
+// counters hold all of their traffic. Stop the node's inbound first.
+func (vc *V2Core) EndConnections(tag string) {
+	var links []*dispatcher.ManagedWriter
+	vc.users.mapLock.RLock()
+	for user := range vc.users.uidMap {
+		if strings.HasPrefix(user, format.UserTag(tag, "")) {
+			links = append(links, vc.dispatcher.UnregisterUser(user)...)
+		}
+	}
+	vc.users.mapLock.RUnlock()
+	dispatcher.WaitEnded(links, time.Second)
 }
 
 func (vc *V2Core) dropLocked(tag, user string) {

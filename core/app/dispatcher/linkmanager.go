@@ -4,6 +4,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -25,6 +26,9 @@ type ManagedWriter struct {
 	// it. The kernel may copy a VLESS Vision download into that connection past
 	// this writer, and then only closing it ends the download.
 	conn net.Conn
+	// ended is set when the connection has let go of the link: nothing counts
+	// on it any more.
+	ended atomic.Bool
 }
 
 func (w *ManagedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -37,6 +41,7 @@ func (w *ManagedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 
 func (w *ManagedWriter) Close() error {
 	w.manager.RemoveWriter(w)
+	w.ended.Store(true)
 	return common.Close(w.writer)
 }
 
@@ -58,10 +63,29 @@ func (d *DefaultDispatcher) RegisterUser(email string) {
 	d.linkManagers.LoadOrStore(email, &LinkManager{})
 }
 
-func (d *DefaultDispatcher) UnregisterUser(email string) {
+// UnregisterUser closes the user's links and returns them.
+func (d *DefaultDispatcher) UnregisterUser(email string) []*ManagedWriter {
 	if old, ok := d.linkManagers.LoadAndDelete(email); ok {
-		old.(*LinkManager).CloseAll()
+		return old.(*LinkManager).CloseAll()
 	}
+	return nil
+}
+
+// WaitEnded waits for closed links to end, so that their last bytes are in the
+// counters, but not longer than limit.
+func WaitEnded(links []*ManagedWriter, limit time.Duration) {
+	if len(links) == 0 {
+		return
+	}
+	const step = 10 * time.Millisecond
+	for deadline := time.Now().Add(limit); len(links) > 0 && time.Now().Before(deadline); {
+		if !links[0].ended.Load() {
+			time.Sleep(step)
+			continue
+		}
+		links = links[1:]
+	}
+	time.Sleep(step) // the two directions of a connection do not end together
 }
 
 // trackLink registers the link with the user's manager. readers are the pipe
@@ -96,18 +120,20 @@ func (m *LinkManager) RemoveWriter(writer *ManagedWriter) {
 	m.mu.Unlock()
 }
 
-func (m *LinkManager) CloseAll() {
+func (m *LinkManager) CloseAll() []*ManagedWriter {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		return
+		return nil
 	}
 	m.closed = true
 	links := m.links
 	m.links = nil
 	m.mu.Unlock()
 
+	closed := make([]*ManagedWriter, 0, len(links))
 	for w, readers := range links {
+		closed = append(closed, w)
 		w.killed.Store(true)
 		common.Close(w.writer)
 		for _, r := range readers {
@@ -120,4 +146,5 @@ func (m *LinkManager) CloseAll() {
 			go raw.Close()
 		}
 	}
+	return closed
 }

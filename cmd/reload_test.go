@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -221,5 +223,36 @@ func TestReloadKeepsHoldOfOpenConnections(t *testing.T) {
 	case <-aEnded:
 		t.Error("A was disconnected by a reload")
 	default:
+	}
+}
+
+// The panel takes its time with the last report. What the customers use
+// meanwhile must not go missing.
+func TestStopReportsEverything(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		stop func(*testNode) error
+	}{
+		{"stop", func(n *testNode) error { return errors.Join(n.nodes.Close(), n.core.Close()) }},
+		{"reload without the node", func(n *testNode) error {
+			b, _ := os.ReadFile(n.config)
+			os.WriteFile(n.config, bytes.Replace(b, []byte(`"NodeID":1`), []byte(`"NodeID":2`), 1), 0o600)
+			return reload(n.config, &n.nodes, &n.core)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			n := startTestNode(t)
+			n.slowPush = 500 * time.Millisecond
+			a, ended := n.download(t, uuidA)
+			if err := tt.stop(n); err != nil {
+				t.Fatal(err)
+			}
+			if !wasCut(ended) {
+				t.Fatal("the download goes on without the node")
+			}
+			if got := n.reported(1); got < a.Load() {
+				t.Errorf("A has %d bytes, reported are %d", a.Load(), got)
+			}
+		})
 	}
 }

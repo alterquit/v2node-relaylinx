@@ -50,6 +50,7 @@ What this changes in practice:
 | A reload or a stop did not wait for a sync or a report in progress. When the panel then answered, the sync worked on the core that was gone and the process crashed; a report still being sent was lost if it failed. | Closing a node cancels its sync, lets a report finish (5 s), and only then takes the core away. |
 | On a VLESS Vision node (with or without REALITY) a long download was counted only when it ended: an hour of video was in no report until then, and in none if the node was restarted first. When its user was removed or expired, it went on to the end. | Counted every 256 KB while it runs, and the customer's connection is closed when the user is removed. The last bytes of a removed user are reported too. |
 | Connections that were open during a reload went on through the old core, where nobody counted them any more: a download of hours was free from the first change of the node's settings on, and removing the user did not end it. | The new core takes over the counters and the open connections. They stay open, are reported, and end when their user is removed. |
+| On a stop (SIGTERM, an update) the last report was made up first and the connections ended after it: what customers used while the panel took its time to answer, up to 10 seconds, was lost. | The connections end first, then the last report is made up. |
 
 ## 3. Security
 

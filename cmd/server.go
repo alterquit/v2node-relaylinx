@@ -239,7 +239,7 @@ func reload(config string, nodes **node.Node, v2core **core.V2Core) error {
 
 	newCore := core.New(newConf)
 	newCore.Continue(*v2core)
-	if err := (*nodes).Close(); err != nil {
+	if err := (*nodes).Handover(newNodes); err != nil {
 		log.WithField("err", err).Warn("Close nodes failed")
 	}
 	if err := (*v2core).Close(); err != nil {

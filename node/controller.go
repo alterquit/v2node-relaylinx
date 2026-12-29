@@ -111,8 +111,15 @@ func (c *Controller) Start(x *core.V2Core) error {
 	return nil
 }
 
-// Close implement the Close() function of the service interface
-func (c *Controller) Close() error {
+// Close stops the node: its connections end, and the last report holds all of
+// their traffic.
+func (c *Controller) Close() error { return c.close(false) }
+
+// Handover stops the node for a reload in which it goes on: the connections
+// stay open, and the new core reports them.
+func (c *Controller) Handover() error { return c.close(true) }
+
+func (c *Controller) close(goesOn bool) error {
 	if c.nodeInfoMonitorPeriodic != nil {
 		c.nodeInfoMonitorPeriodic.Close()
 	}
@@ -128,6 +135,13 @@ func (c *Controller) Close() error {
 	}
 	if c.server == nil {
 		return nil
+	}
+	var err error
+	if !goesOn {
+		// First of all: with a panel that takes its time, connections would
+		// still be busy after the last report was made up.
+		err = c.server.DelNode(c.tag)
+		c.server.EndConnections(c.tag)
 	}
 	// Push the traffic counted since the last report before the counters go
 	// away with the core. Without this every reload or restart silently lost
@@ -148,7 +162,9 @@ func (c *Controller) Close() error {
 		}
 	}
 	limiter.DeleteLimiter(c.tag)
-	err := c.server.DelNode(c.tag)
+	if goesOn {
+		err = c.server.DelNode(c.tag)
+	}
 	if err != nil {
 		return fmt.Errorf("del node error: %s", err)
 	}
