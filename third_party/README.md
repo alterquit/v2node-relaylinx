@@ -22,6 +22,11 @@ Commits on top, in order:
 | `d3a127fe` | v2node protocol additions ported from `wyx2685/xray-core@8b958a12`: AnyTLS and TUIC (proxy + transport), Shadowsocks multi-user lookup cache, sharded replay filter, quieter logs |
 | `4fc7844a` | TLS config: publish hot-reloaded certificates atomically (fixes a data race between the certificate reload ticker and TLS handshakes) |
 
+On top, directly in this tree (`proxy/proxy.go`, marked `[v2node]`): **a spliced download is counted while it
+runs.** On a VLESS Vision node the kernel copies a download straight to the customer once the site's own TLS 1.3 is
+under way. Upstream adds its bytes to the counters when the connection ends; here they are added every 256 KB, at no
+measurable cost. Covered by `core/splice_test.go`; carry the marked part over when the core is updated.
+
 Deliberately **not** carried over from `wyx2685/xray-core`:
 
 - The 63 unreleased upstream `main` commits the fork had merged (breaking

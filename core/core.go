@@ -39,8 +39,10 @@ type V2Core struct {
 
 type UserMap struct {
 	uidMap map[string]int
-	// pending holds traffic that still has to be reported: counts of users
-	// removed since the last report, and batches whose report failed.
+	// removed holds the users that are gone and whose counters are still read:
+	// a connection that is being closed adds its last bytes after the removal.
+	removed map[string]struct{}
+	// pending holds the batches whose report failed.
 	pending map[string][]panel.UserTraffic
 	mapLock sync.RWMutex
 }

@@ -48,6 +48,7 @@ What this changes in practice:
 | When a customer's speed limit was lifted, connections that were open kept the old speed until they ended. | They get the new speed at the next sync, like any other change of the limit. |
 | When the list of online counts timed out, a change of the user list read just before it was lost for good (the panel answers "unchanged" from then on): a customer who had paid could not connect and one who had expired stayed. A start or reload at that moment ended the process, with the node token in the log. | A slow list of online counts only lifts the device limits until the next poll; the users are taken over whatever happens to it. |
 | A reload or a stop did not wait for a sync or a report in progress. When the panel then answered, the sync worked on the core that was gone and the process crashed; a report still being sent was lost if it failed. | Closing a node cancels its sync, lets a report finish (5 s), and only then takes the core away. |
+| On a VLESS Vision node (with or without REALITY) a long download was counted only when it ended: an hour of video was in no report until then, and in none if the node was restarted first. When its user was removed or expired, it went on to the end. | Counted every 256 KB while it runs, and the customer's connection is closed when the user is removed. The last bytes of a removed user are reported too. |
 
 ## 3. Security
 

@@ -7,7 +7,9 @@ import (
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/proxy"
 )
 
 // ManagedWriter wraps the inbound side of a user's link so that removing the
@@ -20,6 +22,10 @@ type ManagedWriter struct {
 	// a no-op for several inbounds (e.g. VLESS), and interrupting only the
 	// uplink let downloads keep streaming after the user was deleted.
 	killed atomic.Bool
+	// conn is the customer's own connection, for a link that runs directly on
+	// it. The kernel may copy a VLESS Vision download into that connection past
+	// this writer, and then only closing it ends the download.
+	conn net.Conn
 }
 
 func (w *ManagedWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -66,7 +72,7 @@ func (d *DefaultDispatcher) UnregisterUser(email string) {
 // has them). It returns false when the user is no longer registered (removed,
 // or replaced by a newer account object with the same email), in which case
 // the caller must drop the link.
-func (d *DefaultDispatcher) trackLink(user *protocol.MemoryUser, writer buf.Writer, readers ...buf.Reader) (buf.Writer, bool) {
+func (d *DefaultDispatcher) trackLink(user *protocol.MemoryUser, conn net.Conn, writer buf.Writer, readers ...buf.Reader) (buf.Writer, bool) {
 	value, ok := d.linkManagers.Load(user.Email)
 	if !ok {
 		return writer, false
@@ -80,7 +86,7 @@ func (d *DefaultDispatcher) trackLink(user *protocol.MemoryUser, writer buf.Writ
 	if manager.links == nil {
 		manager.links = make(map[*ManagedWriter][]buf.Reader)
 	}
-	managed := &ManagedWriter{writer: writer, manager: manager}
+	managed := &ManagedWriter{writer: writer, manager: manager, conn: conn}
 	manager.links[managed] = readers
 	return managed, true
 }
@@ -109,6 +115,12 @@ func (m *LinkManager) CloseAll() {
 		common.Close(w.writer)
 		for _, r := range readers {
 			common.Interrupt(r)
+		}
+		if w.conn != nil {
+			// The TCP connection below TLS: closing the TLS one waits for the
+			// kernel's copy. Some transports take a moment to say goodbye.
+			raw, _, _ := proxy.UnwrapRawConn(w.conn)
+			go raw.Close()
 		}
 	}
 }

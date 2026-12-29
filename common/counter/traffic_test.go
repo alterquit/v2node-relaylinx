@@ -47,17 +47,14 @@ func TestDrainConcurrent(t *testing.T) {
 	}
 }
 
-func TestTakeAndRestore(t *testing.T) {
+func TestDrainAndRestore(t *testing.T) {
 	c := NewTrafficCounter()
 	c.Tx("u", 5)
 	c.Rx("u", 7)
 	s := c.GetCounter("u")
 	u, d := s.Drain()
 	s.Restore(u, d)
-	if up, down := c.Take("u"); up != 5 || down != 7 {
-		t.Fatalf("Take = %d/%d", up, down)
-	}
-	if c.Len() != 0 {
-		t.Fatal("Take must remove the counter")
+	if up, down := s.Drain(); up != 5 || down != 7 {
+		t.Fatalf("Drain = %d/%d", up, down)
 	}
 }

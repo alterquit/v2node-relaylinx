@@ -60,23 +60,20 @@ func (vc *V2Core) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo
 			// Keep going: one stale user must not block removing the rest.
 			errs = append(errs, fmt.Errorf("remove %s: %w", users[i].Uuid, err))
 		}
-		// Close the user's live connections first so nothing keeps counting,
-		// then keep the unreported traffic so it is pushed on the next report
-		// instead of being dropped with the counter.
 		vc.dispatcher.UnregisterUser(user)
-		if up, down := tc.Take(user); up+down > 0 {
-			if uid := vc.users.uidMap[user]; uid != 0 {
-				vc.users.addPendingLocked(tag, panel.UserTraffic{UID: uid, Upload: up, Download: down})
-			}
+		if _, used := tc.Counters.Load(user); used {
+			// The counter and the user's id stay until a report finds nothing new.
+			vc.users.removedLocked(user)
+		} else {
+			delete(vc.users.uidMap, user)
 		}
-		delete(vc.users.uidMap, user)
 	}
 	return errors.Join(errs...)
 }
 
 // GetUserTrafficSlice drains the counters of users above the report threshold
 // (in KB, as configured in the panel) and returns them together with any
-// traffic carried over from removed users or failed reports. Counters are
+// traffic of removed users and of failed reports. Counters are
 // drained with an atomic swap, so bytes counted concurrently are not lost.
 // If the report fails, hand the slice back with RestoreUserTraffic.
 func (vc *V2Core) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserTraffic, error) {
@@ -105,7 +102,15 @@ func (vc *V2Core) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserT
 		c.Counters.Range(func(key, value interface{}) bool {
 			email := key.(string)
 			traffic := value.(*counter.TrafficStorage)
-			if traffic.UpCounter.Load()+traffic.DownCounter.Load() <= threshold {
+			sum := traffic.UpCounter.Load() + traffic.DownCounter.Load()
+			if _, ok := vc.users.removed[email]; ok {
+				if sum == 0 {
+					c.Delete(email)
+					delete(vc.users.uidMap, email)
+					delete(vc.users.removed, email)
+					return true
+				}
+			} else if sum <= threshold {
 				return true
 			}
 			uid := vc.users.uidMap[email]
@@ -141,6 +146,13 @@ func (vc *V2Core) RestoreUserTraffic(tag string, traffic []panel.UserTraffic) {
 	for _, t := range traffic {
 		vc.users.addPendingLocked(tag, t)
 	}
+}
+
+func (u *UserMap) removedLocked(email string) {
+	if u.removed == nil {
+		u.removed = make(map[string]struct{})
+	}
+	u.removed[email] = struct{}{}
 }
 
 func (u *UserMap) addPendingLocked(tag string, t panel.UserTraffic) {
@@ -206,6 +218,7 @@ func (v *V2Core) AddUsers(p *AddUsersParams) (added int, err error) {
 			continue
 		}
 		v.users.uidMap[u.Email] = p.Users[i].Id
+		delete(v.users.removed, u.Email)
 		v.dispatcher.RegisterUser(mUser)
 		added++
 	}

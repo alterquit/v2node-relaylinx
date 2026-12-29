@@ -63,18 +63,6 @@ func (c *TrafficCounter) Delete(uuid string) {
 	c.Counters.Delete(uuid)
 }
 
-// Take removes the user's counter and returns whatever it had accumulated.
-// Connections that still hold the old *TrafficStorage keep counting into it,
-// but nothing reads it any more, so callers should only Take users that have
-// already been removed from the inbound.
-func (c *TrafficCounter) Take(uuid string) (up, down int64) {
-	if cts, ok := c.Counters.LoadAndDelete(uuid); ok {
-		ts := cts.(*TrafficStorage)
-		return ts.UpCounter.Swap(0), ts.DownCounter.Swap(0)
-	}
-	return 0, 0
-}
-
 func (c *TrafficCounter) Rx(uuid string, n int) {
 	cts := c.GetCounter(uuid)
 	cts.DownCounter.Add(int64(n))

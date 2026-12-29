@@ -206,7 +206,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 			common.Interrupt(inboundLink.Reader)
 			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		writer, active := d.trackLink(user, uplinkWriter, outboundLink.Reader, inboundLink.Reader)
+		writer, active := d.trackLink(user, nil, uplinkWriter, outboundLink.Reader, inboundLink.Reader)
 		if !active {
 			common.Close(outboundLink.Writer)
 			common.Close(inboundLink.Writer)
@@ -374,7 +374,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			common.Interrupt(outbound.Reader)
 			return errors.New("Limited ", user.Email, " by conn or ip")
 		}
-		writer, active := d.trackLink(user, outbound.Writer, outbound.Reader)
+		writer, active := d.trackLink(user, sessionInbound.Conn, outbound.Writer, outbound.Reader)
 		if !active {
 			common.Close(outbound.Writer)
 			common.Interrupt(outbound.Reader)
