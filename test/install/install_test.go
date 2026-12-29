@@ -400,6 +400,31 @@ cp "$SCRIPTS/updater.sh" /root/u; mv /usr/local/v2node /usr/local/v2node.old; ec
 	}
 }
 
+// The power goes seconds after the swap: the new program and its unit are there, but empty.
+func TestUpdaterPutsTheOldVersionBackForAnEmptyOne(t *testing.T) {
+	b := newBox(t)
+	out, _ := b.run(`mkdir -p /var/lib/v2node-updater; echo '{"id":"5-1","state":"installing"}' > /var/lib/v2node-updater/job
+cp "$SCRIPTS/updater.sh" /root/u; unit=/etc/systemd/system/v2node.service
+mv /usr/local/v2node /usr/local/v2node.old; cp $unit /usr/local/v2node.old/service.bak
+mkdir /usr/local/v2node; : > /usr/local/v2node/v2node; : > $unit; echo auto-restart > /etc/state; bash /root/u run`)
+	b.want(out, "v1.0.0")
+	if !strings.Contains(b.got("panel"), `"version":"v1.0.0","running":true,"restarts":2,"job":{"id":"5-1","state":"failed","reason":"interrupted"`) {
+		t.Errorf("%s\n%s", b.got("panel"), out)
+	}
+}
+
+// An installation that is still going on would put v2node back after it was removed.
+func TestUninstallWaitsForAnUpdate(t *testing.T) {
+	b := newBox(t)
+	out, _ := b.run(`mkdir -p /var/lib/v2node-updater; cp "$SCRIPTS/updater.sh" /usr/local/bin/v2node-updater; chmod +x /usr/local/bin/v2node-updater
+(flock 9; read -rt 2 < <(tail -f /dev/null); echo done > "$RESULT/update") 9> /var/lib/v2node-updater/lock &
+until ! flock -n /var/lib/v2node-updater/lock true; do :; done
+/usr/local/bin/v2node-updater uninstall; cat "$RESULT/update" > "$RESULT/then"; ls -d /var/lib/v2node-updater > "$RESULT/after" 2>/dev/null`)
+	if strings.TrimSpace(b.got("then")) != "done" || b.got("after") != "" || !strings.Contains(out, "正在更新") {
+		t.Errorf("then %q, after %q\n%s", b.got("then"), b.got("after"), out)
+	}
+}
+
 // A power cut can leave the job file empty, cut off or full of zeros. The
 // server has to go on asking, and to take the next update.
 func TestUpdaterWithABrokenJobFile(t *testing.T) {

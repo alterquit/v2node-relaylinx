@@ -372,6 +372,8 @@ install_v2node() {
     fi
     cp geoip.dat /etc/v2node/geoip.dat.new && cp geosite.dat /etc/v2node/geosite.dat.new || give_up "复制 geo 文件失败，请检查磁盘空间"
 
+    # 先写入磁盘再替换：否则替换后几十秒内断电，新程序会变成空文件
+    sync
     # 从这里开始替换。正在运行的进程不受影响，直到重启服务
     local was_running=false
     check_status && was_running=true
@@ -446,6 +448,7 @@ EOF
         echo -e "${green}v2node ${last_version}${plain} 安装完成，已设置开机自启"
     fi
 
+    sync
     if [[ ! -f /etc/v2node/config.json ]]; then
         # 如果通过 CLI 传入了完整参数，则直接生成配置并跳过交互
         if [[ -n "$API_HOST_ARG" && -n "$NODE_ID_ARG" && -n "$API_KEY_ARG" ]]; then

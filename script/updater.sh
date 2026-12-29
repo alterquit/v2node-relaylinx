@@ -121,7 +121,7 @@ ask_panel() {
 job() {
     jq -nc --arg id "$1" --arg state "$2" --arg reason "$3" --arg detail "$4" \
         '{id: $id, state: $state} + (if $reason == "" then {} else {reason: $reason, detail: $detail} end)' > "$STATE/job.new" \
-        && mv -f "$STATE/job.new" "$STATE/job"
+        && sync && mv -f "$STATE/job.new" "$STATE/job" && sync
 }
 
 # Runs install.sh of the version; sets reason and detail when it fails.
@@ -158,11 +158,13 @@ run() {
     read_config || die "$problem"
     # Nobody else runs, so an update that is still "installing" was cut off.
     if [[ "$(jq -r '.state' "$STATE/job" 2>/dev/null)" == installing ]]; then
-        job "$(jq -r '.id' "$STATE/job")" failed interrupted ""
-        # Cut off by a reboot between the two renames of install.sh: nothing would run here any more.
-        if [[ ! -e "$APP" && -x /usr/local/v2node.old/v2node ]]; then
-            rm -rf /usr/local/v2node && mv /usr/local/v2node.old /usr/local/v2node && systemctl restart v2node
+        # Cut off by a reboot between the two renames of install.sh, or before the new file was on the disk: nothing
+        # would run here any more. First this, then the note: with the note alone nobody would come back to it.
+        if [[ ! -s "$APP" && -s /usr/local/v2node.old/v2node ]]; then
+            [[ -s /usr/local/v2node.old/service.bak ]] && cp -p /usr/local/v2node.old/service.bak /etc/systemd/system/v2node.service
+            rm -rf /usr/local/v2node && mv /usr/local/v2node.old /usr/local/v2node && systemctl daemon-reload && systemctl restart v2node
         fi
+        job "$(jq -r '.id' "$STATE/job")" failed interrupted ""
     fi
     ask_panel || die "$problem"
     version=$(jq -r '.data.version // ""' <<< "$answer")
@@ -265,6 +267,11 @@ status() {
 
 uninstall() {
     systemctl disable --now v2node-updater.timer >/dev/null 2>&1
+    # An installation that is going on would put v2node back after it was removed.
+    if [[ -d "$STATE" ]]; then
+        exec 9> "$STATE/lock"
+        flock -n 9 || { echo "正在更新 v2node，等它结束（最多 20 分钟）..."; flock -w 1200 9; }
+    fi
     rm -rf "$UNIT.service" "$UNIT.timer" "$SELF" "$STATE"
     systemctl daemon-reload
     echo "更新程序已卸载，v2node 没有改动"

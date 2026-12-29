@@ -185,6 +185,8 @@ uninstall() {
         fi
         return 0
     fi
+    # 更新程序（script/updater.sh）没有 v2node 就没有用处；先卸载它，它会等正在进行的更新结束
+    [[ -x /usr/local/bin/v2node-updater ]] && /usr/local/bin/v2node-updater uninstall
     if [[ x"${release}" == x"alpine" ]]; then
         service v2node stop
         rc-update del v2node
@@ -196,8 +198,6 @@ uninstall() {
         systemctl daemon-reload
         systemctl reset-failed
     fi
-    # 更新程序（script/updater.sh）没有 v2node 就没有用处
-    [[ -x /usr/local/bin/v2node-updater ]] && /usr/local/bin/v2node-updater uninstall
     rm /etc/v2node/ -rf
     rm /usr/local/v2node/ -rf
 
