@@ -70,6 +70,7 @@ func newHeaderClient(p *Client) *resty.Client {
 		SetTimeout(p.client.GetClient().Timeout).
 		SetLogger(&redactingLogger{token: p.Token}).
 		SetRedirectPolicy(resty.NoRedirectPolicy())
+	checkConns(c)
 	return c
 }
 

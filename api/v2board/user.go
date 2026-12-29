@@ -3,7 +3,9 @@ package panel
 import (
 	"context"
 	"fmt"
+	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -150,15 +152,29 @@ func (c *Client) ReportUserTraffic(ctx context.Context, userTraffic []UserTraffi
 		data[userTraffic[i].UID] = []int64{userTraffic[i].Upload, userTraffic[i].Download}
 	}
 	const path = "/api/v1/server/UniProxy/push"
+	var connected atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+	})
 	r, err := c.client.R().
 		SetContext(ctx).
 		SetBody(data).
 		ForceContentType("application/json").
 		Post(path)
 	if err != nil {
+		if !connected.Load() {
+			return &notDeliveredError{c.redact(err)}
+		}
 		return c.redact(err)
 	}
-	return c.checkStatus(path, r)
+	if err := c.checkStatus(path, r); err != nil {
+		return err
+	}
+	// A maintenance or parking page also comes with status 200.
+	if body := jsontext.Value(r.Body()); len(body) > 0 && !body.IsValid() {
+		return &notDeliveredError{fmt.Errorf("%s: the answer is not the panel's", path)}
+	}
+	return nil
 }
 
 func (c *Client) ReportNodeOnlineUsers(ctx context.Context, data *map[int][]string) error {

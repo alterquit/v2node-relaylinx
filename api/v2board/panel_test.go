@@ -97,6 +97,24 @@ func TestReportTrafficStatusChecked(t *testing.T) {
 	}
 }
 
+func TestReportAnsweredBySomethingElse(t *testing.T) {
+	body := `<html>Down for maintenance</html>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(body)) }))
+	defer srv.Close()
+	c := newTestClient(t, srv.URL)
+	report := func() error {
+		return c.ReportUserTraffic(context.Background(), []UserTraffic{{UID: 1, Upload: 10, Download: 20}})
+	}
+	if err := report(); !RequestNotDelivered(err) {
+		t.Fatalf("a maintenance page counts as the panel's receipt: %v", err)
+	}
+	for _, body = range []string{`{"data":true}`, ``} {
+		if err := report(); err != nil {
+			t.Fatalf("answer %q: %v", body, err)
+		}
+	}
+}
+
 func TestGetUserListNotModifiedVsEmpty(t *testing.T) {
 	var mode atomic.Value
 	mode.Store("json")
