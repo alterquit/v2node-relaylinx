@@ -223,6 +223,43 @@ bash install.sh --api-host https://panel.example --node-id 3 --api-key k`)
 	}
 }
 
+// One command on a new server: v2node and, when the panel can use it, the updater. It never keeps v2node from running.
+func TestFirstInstallBringsTheUpdater(t *testing.T) {
+	arguments := `bash install.sh --api-host https://panel.example/ --node-id 3 --api-key k`
+	for name, c := range map[string]struct {
+		probe, install, status string
+		want                   bool
+	}{
+		"panel with updates":          {"401", arguments, "200", true},
+		"asked for the config":        {"401", `printf 'y\nhttps://panel.example/\n3\nk\n' | bash install.sh`, "200", true},
+		"plain panel":                 {"404", arguments, "200", false},
+		"panel does not answer":       {"000", arguments, "200", false},
+		"not over plain http":         {"401", strings.Replace(arguments, "https:", "http:", 1), "200", false},
+		"panel refuses it then":       {"401", arguments, "401", false},
+		"without systemd":             {"401", `rmdir /run/systemd/system; ` + arguments, "200", false},
+		"no config, so nobody to ask": {"401", `echo n | bash install.sh`, "200", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBox(t)
+			b.release(binary("v9.0.0", true))
+			b.file("probe", []byte(c.probe))
+			b.panel(1, c.status, `{"data":{}}`)
+			out, ok := b.run(`rm -rf /usr/local/v2node /etc/v2node /etc/systemd/system/v2node.service /etc/state
+cp "$SCRIPTS/install.sh" /root/install.sh
+` + c.install + `; code=$?
+ls /usr/local/bin/v2node-updater /etc/systemd/system/v2node-updater.timer > "$RESULT/set-up" 2>/dev/null
+exit $code`)
+			configured := !strings.HasPrefix(c.install, "echo n") // without a config it is installed and not started
+			if !ok || b.got("version") != "v2node v9.0.0" || (b.got("state") == "running") != configured {
+				t.Errorf("v2node: ok=%v %q %q\n%s", ok, b.got("version"), b.got("state"), out)
+			}
+			if (b.got("set-up") != "") != c.want || strings.Contains(out, "没有装好") != (c.status == "401") {
+				t.Errorf("updater: %q\n%s", b.got("set-up"), out)
+			}
+		})
+	}
+}
+
 // updater sets the updater up on the machine of run and lets it ask n times.
 func updater(n int) string {
 	return `bash "$SCRIPTS/updater.sh" install || exit 9

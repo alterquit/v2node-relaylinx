@@ -41,6 +41,10 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 echo "$url" >> "$RESULT/curl"
+if [[ "$url" == */api/v3/node/update && -z "$body" ]]; then # install.sh: does this panel have it?
+    cat "$SERVE/probe" 2>/dev/null || printf 404
+    exit 0
+fi
 if [[ "$url" == */api/v3/node/update ]]; then
     # The panel: answers panel.1, panel.2, ... in turn (first line the status), then "nothing to do".
     n=$(($(cat "$RESULT/asked" 2>/dev/null) + 1)); echo $n > "$RESULT/asked"

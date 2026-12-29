@@ -20,7 +20,7 @@ wget -N https://raw.githubusercontent.com/alterquit/v2node-relaylinx/main/script
 
 ### 在面板里更新（可选）
 
-在节点服务器上用 root 运行一次：
+面板开启了这个功能时，第一次安装 v2node 会一并装好更新程序。已经在运行 v2node 的服务器，用 root 运行一次：
 
 ```
 bash <(curl -fLs https://raw.githubusercontent.com/alterquit/v2node-relaylinx/main/script/updater.sh) install

@@ -266,6 +266,24 @@ EOF
         fi
 }
 
+# 第一次安装时一并装好更新程序（script/updater.sh），以后在面板里就能更新这台服务器。
+# 只有开启了这个功能的面板，对没有密钥的提问回答 401；其他面板回答 404，什么都不安装。
+setup_updater() {
+    local host="${1%/}" script code
+    [[ "$host" == https://* && -d /run/systemd/system ]] || return 0
+    code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST "$host/api/v3/node/update")
+    [[ "$code" == 401 ]] || return 0
+    echo -e "${green}面板可以更新这台服务器上的 v2node，正在安装更新程序...${plain}"
+    script=$(mktemp)
+    if curl -fLs -o "$script" "https://raw.githubusercontent.com/${REPO}/main/script/updater.sh" && bash "$script" install; then
+        echo "不需要的话，可以运行 v2node-updater uninstall 卸载"
+    else
+        echo -e "${yellow}更新程序没有装好，v2node 不受影响。需要时再运行：${plain}"
+        echo "bash <(curl -fLs https://raw.githubusercontent.com/${REPO}/main/script/updater.sh) install"
+    fi
+    rm -f "$script"
+}
+
 # 下载发布包并用发布附带的 .dgst 文件校验 SHA-256
 # 之前 `curl | pv` 的退出码是 pv 的，下载失败（例如 404）也会被当作成功
 download_and_verify() {
@@ -454,6 +472,7 @@ EOF
         if [[ -n "$API_HOST_ARG" && -n "$NODE_ID_ARG" && -n "$API_KEY_ARG" ]]; then
             generate_v2node_config "$API_HOST_ARG" "$NODE_ID_ARG" "$API_KEY_ARG"
             echo -e "${green}已根据参数生成 /etc/v2node/config.json${plain}"
+            setup_updater "$API_HOST_ARG"
             first_install=false
         else
             cp config.json /etc/v2node/
@@ -534,6 +553,7 @@ EOF
 
             # 生成配置文件（覆盖可能从包中复制的模板）
             generate_v2node_config "$api_host" "$node_id" "$api_key"
+            setup_updater "$api_host"
         else
             echo "${green}已跳过自动生成配置。如需后续生成，可执行: v2node generate${plain}"
         fi
