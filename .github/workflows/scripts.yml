@@ -1,0 +1,36 @@
+name: Scripts
+
+# script/*.sh: in a sandbox (test/install/install_test.go), and the updater on
+# a machine with systemd, from one published version to the next.
+
+on:
+  push:
+    paths: ["script/**", "test/install/**", "test/e2e/mockpanel.py", ".github/workflows/scripts.yml"]
+  pull_request:
+    paths: ["script/**", "test/install/**", "test/e2e/mockpanel.py", ".github/workflows/scripts.yml"]
+
+permissions:
+  contents: read
+
+env:
+  GOEXPERIMENT: jsonv2
+
+jobs:
+  sandbox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27.5"
+      - name: Test
+        run: |
+          go test -c -o /tmp/install.test ./test/install
+          cd test/install && sudo /tmp/install.test -test.v | tee /tmp/out
+          ! grep -E '^\s*--- (SKIP|FAIL)' /tmp/out
+  systemd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Update v0.5.2 to v0.5.3
+        run: sudo --preserve-env=GITHUB_ACTIONS test/install/systemd_test.sh v0.5.2 v0.5.3

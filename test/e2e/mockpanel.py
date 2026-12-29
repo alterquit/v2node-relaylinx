@@ -32,6 +32,8 @@ STATE = {
     "audit_fail": 1,         # number of upcoming audit reports to answer with 503
     "audit": [],             # accepted audit reports: {"node": id, "data": {...}}
     "audit_bad": 0,          # audit calls with the token in the URL or a wrong header
+    "update": None,          # what script/updater.sh hears next, once: {"version", "job"}
+    "updates": [],           # what it said
 }
 
 ALLOW_LOOPBACK = json.dumps({"tag": "e2e-direct", "protocol": "freedom",
@@ -85,6 +87,8 @@ class H(BaseHTTPRequestHandler):
             with LOCK:
                 if "push_fail" in q:
                     STATE["push_fail"] = int(q["push_fail"])
+                if "version" in q:
+                    STATE["update"] = {"version": q["version"], "job": q["job"]}
                 if "restore" in q:
                     STATE["users"] = {k: [dict(u) for u in v] for k, v in INITIAL_USERS.items()}
                     STATE["users_version"] += 1
@@ -123,6 +127,14 @@ class H(BaseHTTPRequestHandler):
                     return self.reply(503, {})
                 STATE["audit"].append({"node": int(self.headers["X-Node-Id"]), "data": data})
             return self.reply(200, {"data": {"report_id": data["report_id"]}})
+        if path == "/api/v3/node/update":
+            data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            if q or self.headers.get("Authorization") != "Bearer " + TOKEN:
+                return self.reply(401, {})
+            with LOCK:
+                STATE["updates"].append(data)
+                answer, STATE["update"] = STATE["update"], None
+            return self.reply(200, {"data": answer or {}})
         node = self.auth(q)
         if node is None:
             return

@@ -28,7 +28,7 @@ bash <(curl -fLs https://raw.githubusercontent.com/alterquit/v2node-relaylinx/ma
 
 之后服务器每分钟向面板（`POST {ApiHost}/api/v3/node/update`）报告一次自己的 v2node 版本；面板回答一个版本时，它就运行那个版本自带的 `install.sh`，再把结果告诉面板。面板不需要登录服务器，服务器也不用开放端口。只会安装本仓库已经发布的、比现在更新的版本，每个任务只做一次；新版本启动失败时会恢复原来的版本。
 
-需要 systemd，以及支持这个接口的面板（没有的话安装时会提示，不会改动任何东西）。`v2node-updater status` 查看状态，`v2node-updater uninstall` 卸载；测试见 `test/install`。
+需要 systemd，以及支持这个接口的面板（没有的话安装时会提示，不会改动任何东西）。`v2node-updater status` 查看状态，`v2node-updater uninstall` 卸载；测试见 `test/install` 和 `.github/workflows/scripts.yml`。
 
 ## 发布新版本
 

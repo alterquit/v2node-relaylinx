@@ -15,7 +15,7 @@
 # POST {ApiHost}/api/v3/node/update.
 
 REPO="${V2NODE_REPO:-alterquit/v2node-relaylinx}"
-RAW="https://raw.githubusercontent.com/${REPO}"
+RAW="${V2NODE_RAW:-https://raw.githubusercontent.com/${REPO}}" # another one only for the tests
 APP=/usr/local/v2node/v2node
 CONFIG=/etc/v2node/config.json
 SELF=/usr/local/bin/v2node-updater
