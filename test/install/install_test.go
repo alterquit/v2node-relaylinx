@@ -304,6 +304,18 @@ func TestUpdaterThatFailsSaysSoAndTriesOnce(t *testing.T) {
 	}
 }
 
+// The reason that goes to the panel is cut between characters, whatever the locale.
+func TestUpdaterCutsALongReason(t *testing.T) {
+	b := newBox(t)
+	b.file("install.sh", []byte("echo '"+strings.Repeat("磁盘空间不足", 50)+"'; exit 1\n"))
+	b.panel(2, "200", `{"data":{"version":"v9.0.0","job":"12-1"}}`)
+	out, _ := b.run("export LC_ALL=C\n" + updater(1))
+	b.want(out, "v1.0.0")
+	if want := `"detail":"` + strings.Repeat("磁盘空间不足", 33) + `磁盘"}`; !strings.HasSuffix(b.got("job"), want) {
+		t.Errorf("job: %s", b.got("job"))
+	}
+}
+
 // The panel can't make a server run anything but a newer published version.
 func TestUpdaterRefuses(t *testing.T) {
 	for name, answer := range map[string]string{

@@ -142,7 +142,7 @@ install_version() {
 }
 
 last_line() {
-    sed 's/\x1b\[[0-9;]*m//g; s/\\033\[[0-9;]*m//g' "$STATE/log" | tr -d '\r' | grep -v '^[[:space:]]*$' | tail -n1 | cut -c1-200
+    sed 's/\x1b\[[0-9;]*m//g; s/\\033\[[0-9;]*m//g' "$STATE/log" | tr -d '\r' | grep -v '^[[:space:]]*$' | tail -n1 | jq -Rr '.[:200]' # cut -c counts bytes on most systems
 }
 
 run() {
