@@ -12,12 +12,27 @@ import (
 	"github.com/wyx2685/v2node/common/rate"
 )
 
+// panelMemory is how long the panel's online count can still hold an address
+// after this node reported it for the last time: the panel keeps a report for
+// 120 s and its list for 60 s, and the node reads the list every 60 s.
+const panelMemory = 4 * time.Minute
+
 var limitLock sync.RWMutex
 var limiter = map[string]*Limiter{}
+
+// seenBefore keeps each node's known addresses across a reload, which makes a
+// new Limiter for the same tag.
+var seenBefore = map[string]lastSeen{}
+
+type lastSeen struct {
+	seen   *sync.Map
+	window int64
+}
 
 func Init() {
 	limitLock.Lock()
 	limiter = map[string]*Limiter{}
+	seenBefore = map[string]lastSeen{}
 	limitLock.Unlock()
 }
 
@@ -35,13 +50,29 @@ type Limiter struct {
 	UserLimitInfo *sync.Map // Key: TagUUID, value: *UserLimitInfo (never mutated after Store)
 	SpeedLimiter  *sync.Map // Key: TagUUID, value: *rate.DynamicBucket
 
-	oldUserOnline atomic.Pointer[sync.Map]    // Key: Ip, value: Uid (previous report window)
-	aliveList     atomic.Pointer[map[int]int] // Key: Uid, value: alive_ip (read-only snapshot)
+	// seen holds the addresses of the report windows that ended within
+	// panelMemory. Key: device, value: int64, when its last window ended.
+	seen       *sync.Map
+	lastWindow atomic.Int64 // when the previous window ended, unix ns
+	// freshUntil (unix ns) is set at the first start of the process: the
+	// panel's count then still holds addresses nobody here remembers.
+	freshUntil int64
+	windowLock sync.Mutex // one GetOnlineDevice at a time
+	pruned     time.Time
+	now        func() time.Time
+
+	aliveList atomic.Pointer[map[int]int] // Key: Uid, value: alive_ip (read-only snapshot)
 
 	// CountConns switches the count below on. Off unless the panel asks for
 	// connection records (node/audit.go).
 	CountConns atomic.Bool
 	conns      sync.Map // Key: Uid, value: *atomic.Int64, connections let through since TakeConns
+}
+
+// device is one address of one customer. Two customers can share an address.
+type device struct {
+	uid int
+	ip  string
 }
 
 // UserLimitInfo is treated as immutable once stored: updates store a copy.
@@ -60,8 +91,8 @@ func AddLimiter(nodetype string, tag string, users []panel.UserInfo, aliveList m
 		UserOnlineIP:  new(sync.Map),
 		UserLimitInfo: new(sync.Map),
 		SpeedLimiter:  new(sync.Map),
+		now:           time.Now,
 	}
-	l.oldUserOnline.Store(new(sync.Map))
 	l.SetAliveList(aliveList)
 	for i := range users {
 		l.UserLimitInfo.Store(format.UserTag(tag, users[i].Uuid), &UserLimitInfo{
@@ -71,8 +102,15 @@ func AddLimiter(nodetype string, tag string, users []panel.UserInfo, aliveList m
 		})
 	}
 	limitLock.Lock()
+	defer limitLock.Unlock()
+	if last, ok := seenBefore[tag]; ok {
+		l.seen = last.seen
+		l.lastWindow.Store(last.window)
+	} else {
+		l.seen = new(sync.Map)
+		l.freshUntil = l.now().Add(panelMemory).UnixNano()
+	}
 	limiter[tag] = l
-	limitLock.Unlock()
 	return l
 }
 
@@ -88,8 +126,12 @@ func GetLimiter(tag string) (info *Limiter, err error) {
 
 func DeleteLimiter(tag string) {
 	limitLock.Lock()
+	defer limitLock.Unlock()
+	if l, ok := limiter[tag]; ok {
+		l.GetOnlineDevice() // ends the window
+		seenBefore[tag] = lastSeen{l.seen, l.lastWindow.Load()}
+	}
 	delete(limiter, tag)
-	limitLock.Unlock()
 }
 
 // SetAliveList replaces the panel's online-IP counts. The map must not be
@@ -231,80 +273,81 @@ func (l *Limiter) checkLimit(taguuid string, ip string, noUDPsource bool) (Dynam
 // checkDevice records ip as online for the user and reports whether the
 // connection must be rejected by the device limit.
 func (l *Limiter) checkDevice(taguuid, ip string, uid, deviceLimit int) (reject bool) {
-	old := l.oldUserOnline.Load()
 	// Fast path: this IP is already known in the current window. This is the
 	// common case (many connections per device) and needs no allocation.
-	if v, ok := l.UserOnlineIP.Load(taguuid); ok {
-		ipMap := v.(*sync.Map)
-		if _, ok := ipMap.Load(ip); ok {
+	v, ok := l.UserOnlineIP.Load(taguuid)
+	if ok {
+		if _, ok := v.(*sync.Map).Load(ip); ok {
 			return false
 		}
-		if _, loaded := ipMap.LoadOrStore(ip, uid); loaded {
-			return false
-		}
-		// A new IP for this user in the current window.
-		if prev, ok := old.Load(ip); ok {
-			if prev.(int) == uid {
-				old.Delete(ip)
-			}
-			return false
-		}
-		if deviceLimit > 0 && deviceLimit <= l.aliveIP(uid) {
-			ipMap.Delete(ip)
-			return true
-		}
-		return false
 	}
-	newIPMap := new(sync.Map)
-	newIPMap.Store(ip, uid)
-	if v, loaded := l.UserOnlineIP.LoadOrStore(taguuid, newIPMap); loaded {
-		// Lost a race with another first connection: retry on the stored map.
-		ipMap := v.(*sync.Map)
-		if _, loaded := ipMap.LoadOrStore(ip, uid); loaded {
-			return false
-		}
-		if prev, ok := old.Load(ip); ok {
-			if prev.(int) == uid {
-				old.Delete(ip)
-			}
-			return false
-		}
-		if deviceLimit > 0 && deviceLimit <= l.aliveIP(uid) {
-			ipMap.Delete(ip)
-			return true
-		}
-		return false
-	}
-	if prev, ok := old.Load(ip); ok {
-		if prev.(int) == uid {
-			old.Delete(ip)
-		}
-		return false
-	}
-	if deviceLimit > 0 && deviceLimit <= l.aliveIP(uid) {
-		l.UserOnlineIP.Delete(taguuid)
+	if l.overLimit(uid, ip, deviceLimit) {
 		return true
 	}
+	if !ok {
+		v, _ = l.UserOnlineIP.LoadOrStore(taguuid, new(sync.Map))
+	}
+	v.(*sync.Map).Store(ip, uid)
 	return false
 }
 
+// overLimit judges an address that is new in this window by the panel's
+// online count. That count is up to panelMemory old and holds the addresses
+// this node reported itself, so a device must not be refused for its own.
+func (l *Limiter) overLimit(uid int, ip string, deviceLimit int) bool {
+	if deviceLimit <= 0 {
+		return false
+	}
+	alive := l.aliveIP(uid)
+	if alive < deviceLimit {
+		return false
+	}
+	now := l.now()
+	if now.UnixNano() < l.freshUntil {
+		return false
+	}
+	if at, ok := l.seen.Load(device{uid, ip}); ok {
+		if at.(int64) == l.lastWindow.Load() {
+			return false
+		}
+		if now.Sub(time.Unix(0, at.(int64))) < panelMemory {
+			alive--
+		}
+	}
+	return alive >= deviceLimit
+}
+
+// GetOnlineDevice returns the addresses seen since the last call and starts a
+// new window.
 func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {
+	l.windowLock.Lock()
+	defer l.windowLock.Unlock()
 	var onlineUser []panel.OnlineUser
-	newOld := new(sync.Map)
+	now := l.now()
+	at := now.UnixNano()
+	l.lastWindow.Store(at)
 	l.UserOnlineIP.Range(func(key, value interface{}) bool {
 		taguuid := key.(string)
 		ipMap := value.(*sync.Map)
 		ipMap.Range(func(key, value interface{}) bool {
 			uid := value.(int)
 			ip := key.(string)
-			newOld.Store(ip, uid)
+			l.seen.Store(device{uid, ip}, at)
 			onlineUser = append(onlineUser, panel.OnlineUser{UID: uid, IP: ip})
 			return true
 		})
 		l.UserOnlineIP.Delete(taguuid) // Reset online device
 		return true
 	})
-	l.oldUserOnline.Store(newOld)
+	if now.Sub(l.pruned) >= time.Minute {
+		l.pruned = now
+		l.seen.Range(func(key, value interface{}) bool {
+			if now.Sub(time.Unix(0, value.(int64))) >= panelMemory {
+				l.seen.Delete(key)
+			}
+			return true
+		})
+	}
 	return &onlineUser, nil
 }
 

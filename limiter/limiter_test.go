@@ -14,6 +14,7 @@ func TestDeviceLimit(t *testing.T) {
 	Init()
 	tag := "t"
 	l := AddLimiter("vless", tag, []panel.UserInfo{{Id: 1, Uuid: "a", DeviceLimit: 1}}, map[int]int{1: 1})
+	l.freshUntil = 0 // long after the start
 	key := format.UserTag(tag, "a")
 	// Panel already sees one device online for uid 1, so a new IP is rejected.
 	if _, reject := l.CheckLimit(key, "1.1.1.1", true); !reject {
@@ -103,4 +104,106 @@ func TestConcurrentSyncAndCheck(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+// The panel's online count is minutes old and holds this node's own reports,
+// so a customer at the limit must not lose a device they already use.
+func TestDeviceLimitKnowsItsOwnDevices(t *testing.T) {
+	const tag = "t"
+	users := []panel.UserInfo{{Id: 1, Uuid: "a", DeviceLimit: 2}, {Id: 2, Uuid: "b", DeviceLimit: 1}}
+	var clock time.Time
+	setup := func() *Limiter {
+		Init()
+		clock = time.Now()
+		l := AddLimiter("vless", tag, users, nil)
+		l.freshUntil = 0
+		l.now = func() time.Time { return clock }
+		return l
+	}
+	check := func(t *testing.T, l *Limiter, uuid, ip string, want bool) {
+		t.Helper()
+		if _, reject := l.CheckLimit(format.UserTag(tag, uuid), ip, true); reject == want {
+			t.Errorf("%s from %s: accepted %v, want %v", uuid, ip, !reject, want)
+		}
+	}
+	window := func(l *Limiter) { // one push interval
+		clock = clock.Add(time.Minute)
+		if _, err := l.GetOnlineDevice(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("quiet for a minute", func(t *testing.T) {
+		l := setup()
+		check(t, l, "a", "1.1.1.1", true)
+		check(t, l, "a", "2.2.2.2", true)
+		window(l)
+		l.SetAliveList(map[int]int{1: 2})
+		check(t, l, "a", "2.2.2.2", true)
+		window(l)
+		clock = clock.Add(30 * time.Second)
+		check(t, l, "a", "1.1.1.1", true)
+		check(t, l, "a", "3.3.3.3", false) // a third device is still refused
+	})
+	t.Run("a third device does not come back for ever", func(t *testing.T) {
+		l := setup()
+		check(t, l, "a", "1.1.1.1", true)
+		window(l)
+		window(l)
+		l.SetAliveList(map[int]int{1: 3}) // three without it
+		check(t, l, "a", "1.1.1.1", false)
+		l.SetAliveList(map[int]int{1: 2})
+		clock = clock.Add(panelMemory)
+		check(t, l, "a", "1.1.1.1", false)
+	})
+	t.Run("two customers behind one address", func(t *testing.T) {
+		l := setup()
+		check(t, l, "a", "1.1.1.1", true)
+		check(t, l, "b", "1.1.1.1", true)
+		window(l)
+		l.SetAliveList(map[int]int{1: 2, 2: 1})
+		check(t, l, "a", "1.1.1.1", true)
+		check(t, l, "b", "1.1.1.1", true)
+	})
+	t.Run("another customer's address is not a pass", func(t *testing.T) {
+		l := setup()
+		check(t, l, "a", "1.1.1.1", true)
+		window(l)
+		l.SetAliveList(map[int]int{2: 1})
+		check(t, l, "b", "1.1.1.1", false)
+	})
+	t.Run("reload", func(t *testing.T) {
+		l := setup()
+		check(t, l, "a", "1.1.1.1", true)
+		window(l)
+		check(t, l, "a", "2.2.2.2", true)
+		DeleteLimiter(tag)
+		l = AddLimiter("vless", tag, users, map[int]int{1: 2})
+		l.now = func() time.Time { return clock }
+		check(t, l, "a", "1.1.1.1", true)
+		check(t, l, "a", "2.2.2.2", true)
+		check(t, l, "a", "3.3.3.3", false)
+	})
+	t.Run("restart of the process", func(t *testing.T) {
+		Init()
+		clock = time.Now()
+		l := AddLimiter("vless", tag, users, map[int]int{1: 2})
+		l.now = func() time.Time { return clock }
+		check(t, l, "a", "1.1.1.1", true) // the panel counts it since before the restart
+		clock = clock.Add(panelMemory + time.Minute)
+		check(t, l, "a", "3.3.3.3", false)
+	})
+	t.Run("nothing is kept for ever", func(t *testing.T) {
+		l := setup()
+		for i := 0; i < 100; i++ {
+			check(t, l, "a", fmt.Sprintf("10.0.0.%d", i), true)
+		}
+		for i := 0; i < 5; i++ {
+			window(l)
+		}
+		l.seen.Range(func(key, _ any) bool {
+			t.Errorf("still holds %v", key)
+			return false
+		})
+	})
 }
