@@ -59,6 +59,9 @@ func TestSpeedLimitBucket(t *testing.T) {
 		t.Fatalf("bucket capacity %d", got)
 	}
 	l.UpdateUser("t", nil, nil, []panel.UserInfo{{Id: 1, Uuid: "a", SpeedLimit: 0}})
+	if got := b.Get().Capacity(); got < 1<<30 {
+		t.Fatalf("a connection that is open stays at %d bytes/s after the limit is gone", got)
+	}
 	if b, _ := l.CheckLimit(format.UserTag("t", "a"), "1.1.1.1", true); b != nil {
 		t.Fatal("removing the limit must drop the bucket")
 	}

@@ -17,6 +17,9 @@ import (
 // 120 s and its list for 60 s, and the node reads the list every 60 s.
 const panelMemory = 4 * time.Minute
 
+// unlimited is a rate (bytes per second) no node reaches.
+const unlimited = 1 << 36
+
 var limitLock sync.RWMutex
 var limiter = map[string]*Limiter{}
 
@@ -172,8 +175,9 @@ func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel
 			} else {
 				l.SpeedLimiter.Store(key, rate.NewDynamicBucket(limit))
 			}
-		} else {
-			l.SpeedLimiter.Delete(key)
+		} else if v, ok := l.SpeedLimiter.LoadAndDelete(key); ok {
+			// Connections that are open keep this bucket: lift it for them too.
+			v.(*rate.DynamicBucket).Update(unlimited)
 		}
 	}
 	for i := range added {
