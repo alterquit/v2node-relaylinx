@@ -178,22 +178,33 @@ run() {
     ask_panel || die "$problem"
 }
 
+# Only these are installed, not all that is needed: RHEL 9 and its relatives can
+# have curl from curl-minimal, and dnf then refuses everything when asked for curl.
+missing_packages() {
+    command -v jq >/dev/null || echo -n "jq "
+    command -v curl >/dev/null || echo -n "curl "
+    command -v flock >/dev/null || echo -n util-linux
+}
+
 install() {
     [[ $EUID -eq 0 ]] || die "请使用 root 运行"
     [[ -d /run/systemd/system ]] || die "更新程序需要 systemd，这台服务器没有。请继续手动更新"
     [[ -x "$APP" ]] || die "这台服务器没有安装 v2node"
-    if ! command -v jq >/dev/null || ! command -v curl >/dev/null || ! command -v flock >/dev/null; then
-        echo "安装 jq、curl..."
+    local need
+    read -r -a need <<< "$(missing_packages)"
+    if [[ ${#need[@]} -gt 0 ]]; then
+        echo "安装 ${need[*]}..."
         if command -v apt-get >/dev/null; then
-            apt-get update -y >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y jq curl util-linux >/dev/null 2>&1
+            apt-get update -y >/dev/null 2>&1; DEBIAN_FRONTEND=noninteractive apt-get install -y "${need[@]}" >/dev/null 2>&1
         elif command -v dnf >/dev/null; then
-            dnf install -y jq curl util-linux >/dev/null 2>&1
+            dnf install -y "${need[@]}" >/dev/null 2>&1
         elif command -v yum >/dev/null; then
-            yum install -y epel-release >/dev/null 2>&1; yum install -y jq curl util-linux >/dev/null 2>&1
+            yum install -y epel-release >/dev/null 2>&1; yum install -y "${need[@]}" >/dev/null 2>&1
         elif command -v pacman >/dev/null; then
-            pacman -S --noconfirm --needed jq curl util-linux >/dev/null 2>&1
+            pacman -S --noconfirm --needed "${need[@]}" >/dev/null 2>&1
         fi
-        command -v jq >/dev/null && command -v curl >/dev/null && command -v flock >/dev/null || die "无法安装 jq 或 curl，请手动安装后再试"
+        read -r -a need <<< "$(missing_packages)"
+        [[ ${#need[@]} -eq 0 ]] || die "无法安装 ${need[*]}，请手动安装后再试"
     fi
     # Asked before anything is changed: a wrong key or a panel without this
     # feature would only show in the log later.

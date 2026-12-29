@@ -316,6 +316,43 @@ func TestUpdaterCutsALongReason(t *testing.T) {
 	}
 }
 
+// RHEL 9 and its relatives: curl can come from curl-minimal, and dnf and yum
+// install nothing at all when curl is among what they are asked for.
+const curlMinimal = `
+for p in dnf yum; do cat > "${SCRIPTS%/*}/bin/$p" <<'X'
+#!/bin/bash
+echo "$*" >> "$RESULT/dnf"
+[[ " $* " != *" curl "* ]] || { echo "curl-minimal conflicts with curl"; exit 1; }
+[[ " $* " != *" jq "* ]] || cp /usr/bin/jq.away /usr/bin/jq
+X
+chmod +x "${SCRIPTS%/*}/bin/$p"; done
+printf '#!/bin/bash\nprintf "%%s\\n" epel-release curl-minimal\n' > "${SCRIPTS%/*}/bin/rpm"; chmod +x "${SCRIPTS%/*}/bin/rpm"
+`
+
+func TestUpdaterInstallsOnlyWhatIsMissing(t *testing.T) {
+	b := newBox(t)
+	out, ok := b.run(curlMinimal + `[[ -x /usr/bin/jq ]] || { echo "no jq in /usr/bin here"; exit 7; }
+mv /usr/bin/jq /usr/bin/jq.away; for p in $(type -ap apt-get); do rm -f "$p"; done; hash -r
+` + updater(1))
+	if b.got("code") == "7" {
+		t.Skip(out)
+	}
+	b.want(out, "v1.0.0")
+	if !ok || b.got("dnf") != "install -y jq" || b.got("units") == "" {
+		t.Errorf("dnf was asked for %q\n%s", b.got("dnf"), out)
+	}
+}
+
+func TestInstallBesideCurlMinimal(t *testing.T) {
+	b := newBox(t)
+	b.release(binary("v9.0.0", true))
+	out, _ := b.run(curlMinimal + "echo 'Rocky Linux release 9.5' > /etc/redhat-release; echo 'VERSION_ID=\"9.5\"' > /etc/os-release\n" + update)
+	b.want(out, "v9.0.0")
+	if b.got("dnf") != "install -y wget unzip tar cronie socat ca-certificates pv" {
+		t.Errorf("yum was asked for %q\n%s", b.got("dnf"), out)
+	}
+}
+
 // The panel can't make a server run anything but a newer published version.
 func TestUpdaterRefuses(t *testing.T) {
 	for name, answer := range map[string]string{

@@ -145,6 +145,8 @@ install_base() {
         local installed_list=$(rpm -qa --qf '%{NAME}\n' 2>/dev/null | sort)
         
         for p in "${packages[@]}"; do
+            # RHEL 9 系可能装的是 curl-minimal，它与 curl 冲突，会让整个安装失败
+            [[ "$p" == curl ]] && command -v curl >/dev/null && continue
             if ! echo "$installed_list" | grep -q "^${p}$"; then
                 missing+=("$p")
             fi
