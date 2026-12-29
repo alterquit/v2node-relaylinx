@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/wyx2685/v2node/common/format"
@@ -147,4 +148,26 @@ func TestSlowOnlineListDoesNotStopTheStart(t *testing.T) {
 		t.Fatalf("the node does not start: %v", strings.ReplaceAll(err.Error(), syncToken, "***"))
 	}
 	c.Close()
+}
+
+// A sync that is waiting for the panel when the node stops must not go on
+// with a core that is gone.
+func TestCloseWaitsForTheSync(t *testing.T) {
+	p, c, core := syncSetup(t)
+	if err := c.Start(core); err != nil {
+		t.Fatal(err)
+	}
+	p.set(`"two"`, panel.UserInfo{Id: 2, Uuid: uuidB})
+	release := p.block("/user")
+	defer release()
+	c.nodeInfoMonitorPeriodic.Close()
+	c.nodeInfoMonitorPeriodic.Start(true)
+	<-p.asked
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		release()
+	}()
+	c.Close()
+	core.Close()
+	time.Sleep(500 * time.Millisecond) // a panic would end the test here
 }

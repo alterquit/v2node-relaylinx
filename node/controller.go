@@ -115,7 +115,8 @@ func (c *Controller) Close() error {
 		c.nodeInfoMonitorPeriodic.Close()
 	}
 	if c.userReportPeriodic != nil {
-		c.userReportPeriodic.Close()
+		// Not cut off: the panel may be counting the report it is sending.
+		c.userReportPeriodic.CloseAfter(5 * time.Second)
 	}
 	if c.renewCertPeriodic != nil {
 		c.renewCertPeriodic.Close()

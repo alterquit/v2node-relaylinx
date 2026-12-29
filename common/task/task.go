@@ -14,6 +14,9 @@ import (
 // the whole core (which drops every user's connections).
 const maxConsecutiveTimeouts = 3
 
+// closeWait is how long Close waits for a run it has cancelled to return.
+const closeWait = 3 * time.Second
+
 type Task struct {
 	Name     string
 	Interval time.Duration
@@ -24,6 +27,9 @@ type Task struct {
 	Stop     chan struct{}
 
 	timeouts int
+	closed   bool
+	cancel   context.CancelFunc // of the latest run
+	ended    chan struct{}      // closed when the latest run has returned
 }
 
 func (t *Task) Start(first bool) error {
@@ -36,6 +42,7 @@ func (t *Task) Start(first bool) error {
 		t.Interval = time.Minute
 	}
 	t.Running = true
+	t.closed = false
 	t.Stop = make(chan struct{})
 	stop := t.Stop
 	t.Access.Unlock()
@@ -76,13 +83,25 @@ func (t *Task) ExecuteWithTimeout() error {
 	ctx, cancel := context.WithTimeout(context.Background(), min(5*t.Interval, 5*time.Minute))
 	defer cancel()
 	done := make(chan error, 1)
+	ended := make(chan struct{})
+	t.Access.Lock()
+	if t.closed {
+		t.Access.Unlock()
+		return nil
+	}
+	t.cancel, t.ended = cancel, ended
+	t.Access.Unlock()
 
 	go func() {
+		defer close(ended)
 		done <- t.Execute(ctx)
 	}()
 
 	select {
 	case <-ctx.Done():
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil // by Close
+		}
 		t.timeouts++
 		if t.timeouts < maxConsecutiveTimeouts {
 			log.Warnf("Task %s execution timed out (%d/%d)", t.Name, t.timeouts, maxConsecutiveTimeouts)
@@ -112,10 +131,34 @@ func (t *Task) safeStop() {
 		t.Running = false
 		close(t.Stop)
 	}
+	t.closed = true
 	t.Access.Unlock()
 }
 
-func (t *Task) Close() {
+// Close stops the task and cancels a run in progress. It returns when that
+// run is over, so the caller can take away what the run was using.
+func (t *Task) Close() { t.CloseAfter(0) }
+
+// CloseAfter is Close for a task that must not be cut off halfway: a run in
+// progress gets this long to finish before it is cancelled.
+func (t *Task) CloseAfter(grace time.Duration) {
 	t.safeStop()
+	t.Access.RLock()
+	cancel, ended := t.cancel, t.ended
+	t.Access.RUnlock()
+	if ended != nil {
+		if grace > 0 {
+			select {
+			case <-ended:
+			case <-time.After(grace):
+			}
+		}
+		cancel()
+		select {
+		case <-ended:
+		case <-time.After(closeWait):
+			log.Warnf("Task %s is still running after it was stopped", t.Name)
+		}
+	}
 	log.Debugf("Task %s stopped", t.Name)
 }

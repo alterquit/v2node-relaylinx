@@ -53,3 +53,64 @@ func TestTimeoutReloadsOnlyAfterRepeats(t *testing.T) {
 		t.Fatal("expected reload after repeated timeouts")
 	}
 }
+
+func TestCloseWaitsForTheRun(t *testing.T) {
+	var over atomic.Bool
+	started := make(chan struct{})
+	tk := &Task{
+		Name:     "t",
+		Interval: time.Hour,
+		Execute: func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			time.Sleep(50 * time.Millisecond)
+			over.Store(true)
+			return ctx.Err()
+		},
+	}
+	tk.Start(true)
+	<-started
+	tk.Close()
+	if !over.Load() {
+		t.Fatal("Close returned while the run was going on")
+	}
+	if tk.timeouts != 0 {
+		t.Fatal("being closed was counted as a timeout")
+	}
+	tk.Close() // nothing runs: returns at once
+}
+
+func TestCloseAfterLetsTheRunFinish(t *testing.T) {
+	var cut atomic.Bool
+	started := make(chan struct{})
+	tk := &Task{
+		Name:     "t",
+		Interval: time.Hour,
+		Execute: func(ctx context.Context) error {
+			close(started)
+			select {
+			case <-ctx.Done():
+				cut.Store(true)
+			case <-time.After(100 * time.Millisecond):
+			}
+			return nil
+		},
+	}
+	tk.Start(true)
+	<-started
+	tk.CloseAfter(5 * time.Second)
+	if cut.Load() {
+		t.Fatal("the run was cancelled within its grace period")
+	}
+}
+
+func TestNoRunAfterClose(t *testing.T) {
+	var runs atomic.Int32
+	tk := &Task{Name: "t", Interval: time.Hour, Execute: func(context.Context) error { runs.Add(1); return nil }}
+	tk.Start(false)
+	tk.Close()
+	tk.ExecuteWithTimeout()
+	if runs.Load() != 0 {
+		t.Fatal("a run started after Close")
+	}
+}
