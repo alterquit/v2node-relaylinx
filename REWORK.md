@@ -34,7 +34,7 @@ What this changes in practice:
 | Traffic counted since the last push for a deleted user was dropped. | Carried over and reported on the next push. |
 | `Load()` then `Store(0)` on counters lost bytes counted in between; two first connections on an inbound could each create a counter and lose one. | `Swap(0)` and `LoadOrStore`. |
 | A removed user's downloads kept streaming (only the upload direction was closed, and not at all for VLESS/VMess/Trojan/SS on stable cores). | Both directions are interrupted for every protocol. Verified: VLESS and SS downloads cut within one pull interval, traffic up to the cut billed. |
-| Panel returning an empty user list was treated as "no change", so every user stayed active. | 304 and an empty list are distinguished; an empty list removes the users. |
+| Panel returning an empty user list was treated as "no change", so every user stayed active. | 304 and an empty list are distinguished; an empty list removes the users, once the panel has sent it three times in a row: one can come from a panel in the middle of an import. |
 | One user the core rejected (or a short SS-2022 key, which panicked) failed the whole add; the rest of the sync was skipped. | Per-user errors; failed users are retried on the next sync. |
 | Limiter wrote plain maps (`AliveList`, `UUIDtoUID`) that connection goroutines read concurrently, which can kill the process with "concurrent map read and map write". | Atomic snapshots and copy-on-write entries; covered by a `-race` stress test. |
 | An expired dynamic speed limit deleted the user's limit entry, after which all their connections were rejected. | Falls back to the user's base limit. |

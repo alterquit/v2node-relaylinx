@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	log "github.com/sirupsen/logrus"
 	panel "github.com/wyx2685/v2node/api/v2board"
 	"github.com/wyx2685/v2node/common/format"
 	"github.com/wyx2685/v2node/conf"
@@ -170,4 +172,35 @@ func TestCloseWaitsForTheSync(t *testing.T) {
 	c.Close()
 	core.Close()
 	time.Sleep(500 * time.Millisecond) // a panic would end the test here
+}
+
+// One empty answer can be a panel in the middle of an import.
+func TestEmptyUserListNeedsConfirming(t *testing.T) {
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	defer log.SetOutput(log.StandardLogger().Out)
+	p, c, core := syncSetup(t)
+	if err := c.Start(core); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	sync := func() { c.nodeInfoMonitor(context.Background()) }
+	p.set(`"empty"`)
+	sync()
+	sync()
+	if !serves(c, uuidA) {
+		t.Fatal("everybody was disconnected by one or two empty lists")
+	}
+	p.set(`"one"`, panel.UserInfo{Id: 1, Uuid: uuidA})
+	sync()
+	p.set(`"empty"`)
+	sync()
+	sync()
+	if !serves(c, uuidA) {
+		t.Fatal("the count of empty lists did not start again")
+	}
+	sync()
+	if serves(c, uuidA) {
+		t.Fatal("a list that stays empty must remove the users")
+	}
 }

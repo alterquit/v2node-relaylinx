@@ -11,6 +11,10 @@ import (
 	vCore "github.com/wyx2685/v2node/core"
 )
 
+// emptyListPolls is how many empty user lists in a row it takes to disconnect
+// everybody: one can come from a panel in the middle of an import or a repair.
+const emptyListPolls = 3
+
 func (c *Controller) startTasks(node *panel.NodeInfo) {
 	// fetch node info task
 	c.nodeInfoMonitorPeriodic = &task.Task{
@@ -140,6 +144,15 @@ func (c *Controller) nodeInfoMonitor(ctx context.Context) (err error) {
 		log.WithField("tag", c.tag).Debug("User list no change")
 		return nil
 	}
+	if len(newU) == 0 && len(c.userList) > 0 {
+		c.emptyLists++
+		if c.emptyLists < emptyListPolls {
+			log.WithField("tag", c.tag).Warnf("The panel says this node has no users (%d of %d times in a row): keeping its %d users until it is sure",
+				c.emptyLists, emptyListPolls, len(c.userList))
+			return nil
+		}
+	}
+	c.emptyLists = 0
 	deleted, added, modified := compareUserList(c.userList, newU)
 	if len(deleted) > 0 {
 		// have deleted users; errors are per user and do not abort the sync

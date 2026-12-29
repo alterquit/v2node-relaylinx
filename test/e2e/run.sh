@@ -59,7 +59,7 @@ check "node reloads a fixed config" 'grep -q "重启成功" "$W/v2node.log" && [
 # 3. removed users are disconnected
 for p in 10808 10809; do (curl -s --socks5-hostname 127.0.0.1:$p --limit-rate 2M -o /dev/null -w '%{size_download}' http://127.0.0.1:18090/huge.bin > "$W/slow-$p"; echo " $?" >> "$W/slow-$p") & done
 sleep 2; curl -s "http://127.0.0.1:18080/control?remove_user=1:101" >/dev/null; curl -s "http://127.0.0.1:18080/control?remove_user=2:201" >/dev/null
-sleep 12
+sleep 25   # node 2 has no user left: the node waits for the third empty list
 check "removed VLESS user's download was cut" '[ -s "$W/slow-10808" ] && ! grep -q "^300000000 " "$W/slow-10808"'
 check "removed SS user's download was cut" '[ -s "$W/slow-10809" ] && ! grep -q "^300000000 " "$W/slow-10809"'
 

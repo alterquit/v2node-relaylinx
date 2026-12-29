@@ -99,6 +99,9 @@ func (c *Client) GetUserList(ctx context.Context) ([]UserInfo, error) {
 		userlist.Users = []UserInfo{}
 	}
 	c.userEtag = r.Header().Get("ETag")
+	if len(userlist.Users) == 0 {
+		c.userEtag = "" // no 304 next time: the caller asks again to be sure
+	}
 	return userlist.Users, nil
 }
 
