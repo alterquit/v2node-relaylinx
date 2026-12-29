@@ -104,7 +104,8 @@ What this changes in practice:
   URLs point at `main` (the repo has no `master` branch).
 - Note: Xray v26.11.9's freedom outbound blocks private and loopback
   destinations by default, so users cannot reach the node's local network or
-  cloud metadata endpoints. Panel `default_out` routes with `finalRules` can
+  cloud metadata endpoints. AnyTLS and TUIC nodes were left out of that
+  until the core's list got them too (tested for every protocol). Panel `default_out` routes with `finalRules` can
   allow specific ranges.
 
 ## Audit records (for the panel's audit log)

@@ -27,6 +27,10 @@ runs.** On a VLESS Vision node the kernel copies a download straight to the cust
 under way. Upstream adds its bytes to the counters when the connection ends; here they are added every 256 KB, at no
 measurable cost. Covered by `core/splice_test.go`; carry the marked part over when the core is updated.
 
+Also directly in this tree (`proxy/freedom/freedom.go`, marked `[v2node]`): **AnyTLS and TUIC customers cannot reach
+the node's own network either.** Upstream blocks loopback and private addresses by default for a list of protocols,
+and these two, which come from the fork, were not on it. Covered by `core/private_test.go`.
+
 Deliberately **not** carried over from `wyx2685/xray-core`:
 
 - The 63 unreleased upstream `main` commits the fork had merged (breaking

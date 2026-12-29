@@ -3,7 +3,6 @@ package core
 import (
 	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -81,32 +80,9 @@ func visionDownload(t *testing.T) (vc *V2Core, tag string, info *panel.NodeInfo,
 		t.Fatal(err)
 	}
 
-	pemCert, _ := os.ReadFile(cf)
-	block, _ := pem.Decode(pemCert)
-	leaf, _ := x509.ParseCertificate(block.Bytes)
-	pin := sha256.Sum256(leaf.Raw)
-	door := freePort(t, "tcp")
-	cc := &coreConf.Config{}
-	if err := json.Unmarshal(fmt.Appendf(nil, `{"log":{"loglevel":"error"},
- "inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"dokodemo-door","settings":{"address":"127.0.0.1","port":%d,"network":"tcp"}}],
- "outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":%q,"encryption":"none","flow":"xtls-rprx-vision"}]}]},
-  "streamSettings":{"network":"tcp","security":"tls","tlsSettings":{"serverName":"node.test","fingerprint":"chrome","pinnedPeerCertSha256":%q}}}]}`,
-		door, site.Addr().(*net.TCPAddr).Port, port, visionUser, hex.EncodeToString(pin[:])), cc); err != nil {
-		t.Fatal(err)
-	}
-	built, err := cc.Build()
-	if err != nil {
-		t.Fatal(err)
-	}
-	client, err := core.New(built)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { client.Close() })
-
+	door := startClient(t, site.Addr().(*net.TCPAddr).Port, fmt.Sprintf(`{"protocol":"vless",
+  "settings":{"vnext":[{"address":"127.0.0.1","port":%d,"users":[{"id":%q,"encryption":"none","flow":"xtls-rprx-vision"}]}]},
+  "streamSettings":{"network":"tcp","security":"tls","tlsSettings":%s}}`, port, visionUser, clientTLS(cf, "")))
 	c, err := tls.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", door), &tls.Config{InsecureSkipVerify: true})
 	if err != nil {
 		t.Fatal(err)
@@ -128,6 +104,43 @@ func visionDownload(t *testing.T) (vc *V2Core, tag string, info *panel.NodeInfo,
 		}
 	}()
 	return
+}
+
+// clientTLS is what a client needs to trust the certificate in the file.
+func clientTLS(certFile, alpn string) string {
+	pemCert, _ := os.ReadFile(certFile)
+	block, _ := pem.Decode(pemCert)
+	pin := sha256.Sum256(block.Bytes)
+	if alpn != "" {
+		alpn = `,"alpn":["` + alpn + `"]`
+	}
+	return fmt.Sprintf(`{"serverName":"node.test","pinnedPeerCertSha256":%q%s}`, hex.EncodeToString(pin[:]), alpn)
+}
+
+// startClient runs a customer's app: what connects to the port it returns goes
+// through outbound to the given port of 127.0.0.1, as the node sees it.
+func startClient(t *testing.T, to int, outbound string) (door int) {
+	t.Helper()
+	door = freePort(t, "tcp")
+	cc := &coreConf.Config{}
+	if err := json.Unmarshal(fmt.Appendf(nil, `{"log":{"loglevel":"none","access":"none"},
+ "inbounds":[{"listen":"127.0.0.1","port":%d,"protocol":"dokodemo-door","settings":{"address":"127.0.0.1","port":%d,"network":"tcp"}}],
+ "outbounds":[%s]}`, door, to, outbound), cc); err != nil {
+		t.Fatal(err)
+	}
+	built, err := cc.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := core.New(built)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+	return door
 }
 
 func waitFor(t *testing.T, what string, ok func() bool) {
