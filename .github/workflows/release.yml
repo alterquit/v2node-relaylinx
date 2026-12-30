@@ -5,12 +5,14 @@ name: Build and Release
 #   - git tag v0.5.1 && git push origin v0.5.1
 # Either way the tests run first, then every platform is built and attached to
 # the GitHub release that install.sh downloads from.
-# Pushes to main and pull requests only run the tests.
+# Pushes to main and dev and pull requests only run the tests. main is live: the
+# nodes download script/ from it. Finished work waits for its release on dev.
 
 on:
   push:
     branches:
       - main
+      - dev
     tags:
       - "v*"
   pull_request:
